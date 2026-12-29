@@ -1,6 +1,7 @@
 """All Redis access. State changes that must not be split are Lua scripts."""
 
 import json
+import re
 import time
 
 from redis.asyncio import Redis
@@ -8,8 +9,14 @@ from redis.exceptions import ResponseError
 
 from .config import Settings
 from .models import Job, Result
+from .roles import ROLE_OF
 
-GROUPS = {"develop": "developers", "review": "reviewers"}
+GROUPS = {
+    "triage": "triagers",
+    "develop": "developers",
+    "review": "reviewers",
+    "security": "security-reviewers",
+}
 
 # KEYS: task. ARGV: done field, owner token.
 BEGIN = """
@@ -39,12 +46,12 @@ return 1
 """
 
 # Park a rate-limited job and give the attempt back.
-# KEYS: task, scheduled set, stream. ARGV: owner, due time, member, group, entry id.
+# KEYS: task, scheduled set, stream. ARGV: owner, due time, member, group, entry id, status.
 DEFER = """
 if redis.call('HGET', KEYS[1], 'owner') ~= ARGV[1] then return 0 end
 redis.call('ZADD', KEYS[2], ARGV[2], ARGV[3])
 redis.call('HINCRBY', KEYS[1], 'attempts', -1)
-redis.call('HSET', KEYS[1], 'status', 'rate_limited')
+redis.call('HSET', KEYS[1], 'status', ARGV[6])
 redis.call('XACK', KEYS[3], ARGV[4], ARGV[5])
 return 1
 """
@@ -60,6 +67,14 @@ redis.call('HINCRBY', KEYS[1], 'attempts', -1)
 redis.call('HSET', KEYS[1], 'status', 'queued', 'owner', '')
 redis.call('XACK', KEYS[2], ARGV[4], ARGV[5])
 return 1
+"""
+
+# Versions are never overwritten. KEYS: index, counters. ARGV: name, payload, key stem.
+REMEMBER = """
+local version = redis.call('HINCRBY', KEYS[2], ARGV[1], 1)
+redis.call('SET', ARGV[3] .. ':' .. version, ARGV[2])
+redis.call('HSET', KEYS[1], ARGV[1], version)
+return version
 """
 
 # KEYS: scheduled set. ARGV: now.
@@ -96,8 +111,8 @@ class Store:
                 if "BUSYGROUP" not in str(error):
                     raise
 
-    async def submit(self, task_id: str, description: str, base: str) -> None:
-        job = Job(task_id=task_id, stage="develop", revision=0)
+    async def submit(self, task_id: str, description: str, base: str, stage: str) -> None:
+        job = Job(task_id=task_id, stage=stage, revision=0)
         await self.ensure_groups()
         async with self.redis.pipeline(transaction=True) as pipe:
             pipe.hset(
@@ -105,7 +120,7 @@ class Store:
                 mapping={"description": description, "base": base, "status": "queued", "attempts": 0},
             )
             pipe.sadd(self.key("tasks"), task_id)
-            pipe.xadd(self.stream("develop"), {"job": job.model_dump_json()})
+            pipe.xadd(self.stream(stage), {"job": job.model_dump_json()})
             await pipe.execute()
 
     async def task(self, task_id: str) -> dict:
@@ -133,7 +148,7 @@ class Store:
                 result.model_dump_json(),
                 status,
                 follow_up.model_dump_json() if follow_up else "",
-                "developer" if job.stage == "develop" else "reviewer",
+                ROLE_OF[job.stage],
                 owner.split(":")[0],
             )
         )
@@ -152,7 +167,9 @@ class Store:
             )
         )
 
-    async def defer(self, job: Job, owner: str, entry_id: str, delay: float) -> bool:
+    async def defer(
+        self, job: Job, owner: str, entry_id: str, delay: float, status: str = "rate_limited"
+    ) -> bool:
         stream = self.stream(job.stage)
         member = json.dumps({"stream": stream, "job": job.model_dump_json()})
         return bool(
@@ -167,6 +184,7 @@ class Store:
                 member,
                 GROUPS[job.stage],
                 entry_id,
+                status,
             )
         )
 
@@ -185,6 +203,58 @@ class Store:
                 entry_id,
             )
         )
+
+    async def remember(self, name: str, value: str, source: str, kind: str = "hypothesis") -> int:
+        name = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")[:64]
+        if not name:
+            return 0
+        payload = json.dumps(
+            {"value": value[:2000], "source": source, "kind": kind, "at": int(time.time())}
+        )
+        return await self.redis.eval(
+            REMEMBER,
+            2,
+            self.key("memory"),
+            self.key("memory-versions"),
+            name,
+            payload,
+            self.key("memory", name),
+        )
+
+    async def recall(self, name: str, version: int | None = None) -> dict | None:
+        version = version or await self.redis.hget(self.key("memory"), name)
+        raw = await self.redis.get(self.key("memory", name, str(version))) if version else None
+        return {"name": name, "version": int(version), **json.loads(raw)} if raw else None
+
+    async def memory(self) -> list[dict]:
+        names = sorted(await self.redis.hkeys(self.key("memory")))
+        return [await self.recall(name) for name in names]
+
+    async def memory_context(self) -> str:
+        """Facts a person verified come first; the rest is labelled as unverified."""
+        entries = sorted(await self.memory(), key=lambda e: (e["kind"] != "fact", -e["at"]))[:20]
+        return "\n".join(
+            f"[{'verified' if e['kind'] == 'fact' else 'unverified'}] {e['name']}: {e['value']}"
+            for e in entries
+        )
+
+    def day_key(self) -> str:
+        return self.key("spend", time.strftime("%Y-%m-%d"))
+
+    async def spent_today(self) -> tuple[float, int]:
+        data = await self.redis.hgetall(self.day_key())
+        return float(data.get("cost", 0)), int(data.get("calls", 0))
+
+    async def record_call(self, task_id: str, provider: str, tokens: int, cost: float | None) -> None:
+        async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.hincrby(self.day_key(), "calls", 1)
+            pipe.hincrby(self.key("usage", provider), "tokens", tokens)
+            if cost is not None:
+                pipe.hincrbyfloat(self.day_key(), "cost", cost)
+                pipe.hincrbyfloat(self.key("usage", provider), "cost", cost)
+                pipe.hincrbyfloat(self.task_key(task_id), "cost", cost)
+            pipe.expire(self.day_key(), 7 * 86400)
+            await pipe.execute()
 
     async def emit(self, kind: str, **fields: str) -> None:
         """Recent activity, for the dashboard only. Nothing depends on it."""

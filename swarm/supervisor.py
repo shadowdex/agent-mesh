@@ -13,10 +13,10 @@ from typing import Literal
 import psutil
 from pydantic import BaseModel, Field, model_validator
 
-from .config import ROOT, Settings, load_config
+from .config import ROOT, Settings, load_config, worker_env
 from .models import Job
+from .roles import STAGES
 from .store import GROUPS, Store
-from .worker import ROLE_STAGE
 
 log = logging.getLogger("swarm")
 
@@ -157,7 +157,7 @@ async def run(settings: Settings, interval: float = 2.0, meter: Meter | None = N
         process = subprocess.Popen(
             [sys.executable, "-m", "swarm", "worker", role],
             cwd=ROOT,
-            env={**os.environ, "SWARM_AGENT_ID": agent_id},
+            env={**worker_env(role), "SWARM_AGENT_ID": agent_id},
             start_new_session=True,  # Ctrl-C reaches the supervisor, which drains them
         )
         workers.append({"role": role, "id": agent_id, "process": process, "at": time.monotonic()})
@@ -177,7 +177,7 @@ async def run(settings: Settings, interval: float = 2.0, meter: Meter | None = N
             running = {r: sum(w["role"] == r for w in active) for r in bounds}
             jobs = {}
             for role in bounds:
-                stage = ROLE_STAGE[role]
+                stage = STAGES[role]
                 info = await store.redis.xinfo_groups(store.stream(stage))
                 group = next(g for g in info if g["name"] == GROUPS[stage])
                 jobs[role] = (group.get("lag") or 0) + group["pending"]

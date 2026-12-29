@@ -2,7 +2,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-Stage = Literal["develop", "review"]
+Stage = Literal["triage", "develop", "review", "security"]
 
 
 class Job(BaseModel):
@@ -14,7 +14,7 @@ class Job(BaseModel):
 
 
 class Result(BaseModel):
-    commit: str
+    commit: str = ""
     passed: bool = True
     detail: str = ""
     tokens: int = 0

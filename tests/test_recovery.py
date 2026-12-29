@@ -129,7 +129,7 @@ def test_stale_owner_cannot_save(env):
     async def scenario():
         settings = Settings()
         store = Store(settings)
-        await store.submit("task-stale", "fix", repo.ensure_sample_repo(settings))
+        await store.submit("task-stale", "fix", repo.ensure_sample_repo(settings), "develop")
         job = Job(task_id="task-stale", stage="develop", revision=0)
         await store.begin(job, "slow")
         await store.begin(job, "fast")

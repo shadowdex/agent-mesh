@@ -3,21 +3,27 @@ import logging
 import os
 import signal
 import socket
-import subprocess
-import sys
 import time
 import uuid
 
 from pydantic import ValidationError
 
 from . import repo
-from .config import Settings, worker_config
+from .config import API_KEY_ENV, Settings, load_config, worker_config
 from .models import Job, Result
-from .providers import RateLimited, make_provider
+from .providers import RateLimited, Request, Usage, make_provider
+from .roles import (
+    ACTIVE,
+    STAGES,
+    develop_prompt,
+    parse_json,
+    security_prompt,
+    triage_prompt,
+)
 from .store import Store
 
 log = logging.getLogger("swarm")
-ROLE_STAGE = {"developer": "develop", "reviewer": "review"}
+BUDGET_RETRY = 3600
 
 
 def crash_point(name: str) -> None:
@@ -26,16 +32,26 @@ def crash_point(name: str) -> None:
         os._exit(17)
 
 
+class OverBudget(Exception):
+    def __init__(self, reason: str, final: bool = False):
+        super().__init__(reason)
+        self.final = final  # final: this task is over, not just today
+
+
 class Worker:
     def __init__(self, role: str, settings: Settings):
         config = worker_config(role)
         self.role = role
-        self.stage = ROLE_STAGE[role]
+        self.stage = STAGES[role]
         self.settings = settings
         self.store = Store(settings)
+        self.config = config
         self.model = config["provider"]
         self.auth = config["auth"]
-        self.provider = make_provider(self.model, self.auth)
+        self.budget = load_config()["budget"]
+        self.checks = load_config()["checks"]["commands"]
+        # The reviewer only runs checks, so it needs no model.
+        self.provider = None if role == "reviewer" else make_provider(self.model, self.auth)
         self.id = os.environ.get("SWARM_AGENT_ID") or (
             f"{role}-{socket.gethostname().split('.')[0]}-{uuid.uuid4().hex[:6]}"
         )
@@ -117,7 +133,7 @@ class Worker:
             await self.store.ack(self.stage, entry_id)
             return
         if attempt > self.settings.max_attempts:
-            failed = Result(commit="", passed=False, detail="attempt limit reached")
+            failed = Result(passed=False, detail="attempt limit reached")
             await self.store.finish(job, owner, failed, "needs_human", None)
             await self.store.ack(self.stage, entry_id)
             return
@@ -132,34 +148,40 @@ class Worker:
         await self.store.redis.hset(
             self.store.key("agent", self.id), mapping={"task": job.task_id, **self.claimed}
         )
-        await self.store.redis.hset(
-            self.store.task_key(job.task_id), "status", f"{job.stage}ing"
-        )
+        await self.store.redis.hset(self.store.task_key(job.task_id), "status", ACTIVE[job.stage])
         await self.store.emit("claimed", agent=self.id, stage=job.stage, task=job.task_id)
         keeper = asyncio.create_task(self.keep_claim(job, owner, entry_id))
         try:
             task = await self.store.task(job.task_id)
-            if job.stage == "develop":
-                result, status, follow_up = await self.develop(job, task)
-            else:
-                result, status, follow_up = await self.review(job, task)
+            step = {
+                "triage": self.triage,
+                "develop": self.develop,
+                "review": self.review,
+                "security": self.security,
+            }[job.stage]
+            try:
+                result, status, follow_up = await step(job, task)
+            except OverBudget as over:
+                if not over.final:
+                    log.warning("%s: %s", job.task_id, over)
+                    await self.store.defer(job, owner, entry_id, BUDGET_RETRY, "budget_paused")
+                    return
+                result, status, follow_up = Result(passed=False, detail=str(over)), "needs_human", None
             crash_point("before_save")
             saved = await self.store.finish(job, owner, result, status, follow_up)
             crash_point("after_save")
-            if saved:
-                log.info("%s %s -> %s", job.task_id, job.stage, status)
-                await self.record_usage(result)
-                await self.store.emit(
-                    "finished",
-                    agent=self.id,
-                    stage=job.stage,
-                    task=job.task_id,
-                    status=status,
-                    to=follow_up.stage if follow_up else "",
-                )
-            else:
+            if not saved:
                 log.warning("%s: ownership lost, result discarded", job.task_id)
                 return  # the new owner acknowledges
+            log.info("%s %s -> %s", job.task_id, job.stage, status)
+            await self.store.emit(
+                "finished",
+                agent=self.id,
+                stage=job.stage,
+                task=job.task_id,
+                status=status,
+                to=follow_up.stage if follow_up else "",
+            )
             await self.store.ack(self.stage, entry_id)
         except RateLimited as limit:
             log.warning("%s: %s", job.task_id, limit)
@@ -179,52 +201,124 @@ class Worker:
                 self.store.key("agent", self.id), mapping={"task": "", **self.claimed}
             )
 
-    async def record_usage(self, result: Result) -> None:
-        await self.store.redis.hincrby(self.store.key("usage", self.model), "tokens", result.tokens)
+    async def ask(self, job: Job, task: dict, tree, prompt: str, readonly: bool) -> Usage:
+        """One model call, within budget, with the opt-in API key fallback."""
+        cost, calls = await self.store.spent_today()
+        if float(task.get("cost", 0)) >= self.budget["max_task_cost_usd"]:
+            raise OverBudget("task cost limit reached", final=True)
+        if cost >= self.budget["max_daily_cost_usd"] or calls >= self.budget["max_daily_model_calls"]:
+            raise OverBudget("daily budget reached")
+        request = Request(
+            role=self.role,
+            prompt=prompt,
+            tree=tree,
+            auth=self.auth,
+            revision=job.revision,
+            readonly=readonly,
+            timeout=self.budget["job_timeout_seconds"],
+            max_cost_usd=self.budget["max_task_cost_usd"],
+        )
+        try:
+            usage = await self.provider.run(request)
+        except RateLimited:
+            key = API_KEY_ENV.get(self.model)
+            fallback = self.config.get("fallback_to_api_key") and self.auth == "subscription"
+            if not fallback or (self.model != "mock" and not os.environ.get(key or "")):
+                raise
+            log.warning("%s: subscription limit, using the API key", job.task_id)
+            request.auth = "api_key"
+            usage = await self.provider.run(request)
+        await self.store.record_call(job.task_id, self.model, usage.tokens, usage.cost_usd)
+        return usage
 
-    async def develop(self, job: Job, task: dict) -> tuple[Result, str, Job]:
-        previous = task.get("commit") or task["base"]
-        name = f"{job.task_id}-develop-{job.revision}"
-        tree = await asyncio.to_thread(repo.add_worktree, self.settings, name, previous)
-        usage = await self.provider.run_agent(tree, task["description"], job.revision)
+    def allowed(self, role: str) -> bool:
+        return role in self.config.get("next", []) and role in load_config()["workers"]
+
+    async def worktree(self, job: Job, commit: str):
+        name = f"{job.task_id}-{job.stage}-{job.revision}"
+        return await asyncio.to_thread(repo.add_worktree, self.settings, name, commit)
+
+    async def keep_facts(self, job: Job, answer: dict) -> None:
+        for fact in (answer.get("facts") or [])[:5]:
+            if isinstance(fact, dict) and fact.get("name") and fact.get("value"):
+                await self.store.remember(str(fact["name"]), str(fact["value"]), job.task_id)
+
+    async def triage(self, job: Job, task: dict):
+        tree = await self.worktree(job, task["base"])
+        prompt = triage_prompt(task["description"], await self.store.memory_context())
+        usage = await self.ask(job, task, tree, prompt, readonly=True)
+        answer = parse_json(usage.text)
+        result = Result(detail=usage.text[-4000:], tokens=usage.tokens, cost_usd=usage.cost_usd)
+        if answer.get("next") != "developer" or not self.allowed("developer"):
+            return result, "needs_human", None
+        await self.keep_facts(job, answer)
+        await self.store.redis.hset(
+            self.store.task_key(job.task_id),
+            mapping={
+                "acceptance": str(answer.get("acceptance", ""))[:4000],
+                "security_review": "1" if answer.get("security_review") is True else "0",
+            },
+        )
+        return result, "queued", Job(task_id=job.task_id, stage="develop", revision=0)
+
+    async def develop(self, job: Job, task: dict):
+        tree = await self.worktree(job, task.get("commit") or task["base"])
+        prompt = develop_prompt(
+            task["description"],
+            task.get("acceptance", ""),
+            task.get("feedback", ""),
+            await self.store.memory_context(),
+        )
+        usage = await self.ask(job, task, tree, prompt, readonly=False)
         repo.git(tree, "add", "-A")
         repo.git(tree, "commit", "-q", "--allow-empty", "-m", f"{job.task_id} revision {job.revision}")
         commit = repo.git(tree, "rev-parse", "HEAD")
         # Keep the commit reachable under a stable name.
         repo.git(tree, "branch", "-f", f"task/{job.task_id}/r{job.revision}", commit)
+        await self.keep_facts(job, parse_json(usage.text))
         await self.store.redis.hset(self.store.task_key(job.task_id), "commit", commit)
         result = Result(commit=commit, tokens=usage.tokens, cost_usd=usage.cost_usd)
+        if not self.allowed("reviewer"):
+            return result, "needs_human", None
         return result, "awaiting_review", Job(task_id=job.task_id, stage="review", revision=job.revision)
 
-    async def review(self, job: Job, task: dict) -> tuple[Result, str, Job | None]:
-        name = f"{job.task_id}-review-{job.revision}"
-        tree = await asyncio.to_thread(repo.add_worktree, self.settings, name, task["commit"])
-        passed, detail = await asyncio.to_thread(run_checks, tree)
-        result = Result(commit=task["commit"], passed=passed, detail=detail)
-        if passed:
-            return result, "approved", None
-        if job.revision >= self.settings.max_revisions:
+    async def revise(self, job: Job, result: Result):
+        """Send failed work back to the developer, a limited number of times."""
+        if job.revision >= self.settings.max_revisions or not self.allowed("developer"):
             return result, "needs_human", None
+        await self.store.redis.hset(self.store.task_key(job.task_id), "feedback", result.detail[-2000:])
         retry = Job(task_id=job.task_id, stage="develop", revision=job.revision + 1)
         return result, "revision_requested", retry
 
+    async def review(self, job: Job, task: dict):
+        tree = await self.worktree(job, task["commit"])
+        passed, detail = await asyncio.to_thread(repo.run_checks, tree, self.checks)
+        result = Result(commit=task["commit"], passed=passed, detail=detail)
+        path = repo.save_artifact(self.settings, job.task_id, f"checks-r{job.revision}.txt", detail)
+        await self.store.redis.hset(self.store.task_key(job.task_id), "artifact:checks", path)
+        if not passed:
+            return await self.revise(job, result)
+        if task.get("security_review") != "1":
+            return result, "approved", None
+        if not self.allowed("security_reviewer"):
+            return result, "needs_human", None  # a required review is never skipped
+        follow_up = Job(task_id=job.task_id, stage="security", revision=job.revision)
+        return result, "awaiting_security", follow_up
 
-def run_checks(tree) -> tuple[bool, str]:
-    output = []
-    for command in (["pytest", "-q", "-p", "no:cacheprovider"], ["ruff", "check", "--no-cache", "."]):
-        try:
-            done = subprocess.run(
-                [sys.executable, "-m", *command],
-                cwd=tree,
-                env=repo.clean_env(),
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return False, f"{command[0]} timed out"
-        output.append(done.stdout[-1000:] + done.stderr[-500:])
-        if done.returncode:
-            return False, "\n".join(output)
-    return True, "\n".join(output)
+    async def security(self, job: Job, task: dict):
+        tree = await self.worktree(job, task["commit"])
+        diff = repo.git(tree, "diff", task["base"], task["commit"])
+        usage = await self.ask(job, task, tree, security_prompt(task["description"], diff), True)
+        answer = parse_json(usage.text)
+        result = Result(
+            commit=task["commit"],
+            passed=answer.get("approve") is True,
+            detail=str(answer.get("reason", ""))[:4000],
+            tokens=usage.tokens,
+            cost_usd=usage.cost_usd,
+        )
+        if result.passed:
+            return result, "approved", None
+        if answer.get("approve") is not False:
+            return result, "needs_human", None
+        return await self.revise(job, result)

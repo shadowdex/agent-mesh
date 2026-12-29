@@ -1,18 +1,88 @@
 services:
   redis:
-    image: redis:8
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    image: redis:8@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction",
+              "--maxmemory", "256mb", "--requirepass", "${REDIS_PASSWORD:?run: uv run swarm init}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    cpus: 1
+    mem_limit: 512m
     ports: ["127.0.0.1:6411:6379"]
     volumes: ["redis-data:/data"]
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 2s
       retries: 15
 
   redisinsight:
-    image: redis/redisinsight:latest
+    image: redis/redisinsight@sha256:5a3015f1e220c8e3ffe9c4cab0677e118880a885ca584244fcc8c90a74b0e13f
     ports: ["127.0.0.1:5541:5540"]
     depends_on: [redis]
 
+  triage:
+    profiles: [workers]
+    build: {context: ., dockerfile: docker/Dockerfile, target: "${TRIAGE_IMAGE:-worker-mock}"}
+    command: ["worker", "triage"]
+    depends_on: {redis: {condition: service_healthy}}
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes: ["swarm-data:/data"]
+    cpus: 1
+    mem_limit: 1g
+    pids_limit: 256
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  developer:
+    profiles: [workers]
+    build: {context: ., dockerfile: docker/Dockerfile, target: "${DEVELOPER_IMAGE:-worker-mock}"}
+    command: ["worker", "developer"]
+    depends_on: {redis: {condition: service_healthy}}
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+    volumes: ["swarm-data:/data"]
+    cpus: 1
+    mem_limit: 1g
+    pids_limit: 256
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  reviewer:
+    profiles: [workers]
+    build: {context: ., dockerfile: docker/Dockerfile, target: "${REVIEWER_IMAGE:-worker-mock}"}
+    command: ["worker", "reviewer"]
+    depends_on: {redis: {condition: service_healthy}}
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes: ["swarm-data:/data"]
+    cpus: 1
+    mem_limit: 1g
+    pids_limit: 256
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  security-reviewer:
+    profiles: [workers]
+    build: {context: ., dockerfile: docker/Dockerfile, target: "${SECURITY_IMAGE:-worker-mock}"}
+    command: ["worker", "security_reviewer"]
+    depends_on: {redis: {condition: service_healthy}}
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      CODEX_API_KEY: ${CODEX_API_KEY:-}
+    volumes: ["swarm-data:/data"]
+    cpus: 1
+    mem_limit: 1g
+    pids_limit: 256
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
 volumes:
   redis-data:
+  swarm-data:

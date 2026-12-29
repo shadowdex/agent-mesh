@@ -1,14 +1,18 @@
 """Monitoring page; it only writes agent nicknames. Bind to localhost: task data can contain code."""
 
+import base64
 import json
+import os
+import secrets
 import time
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import Settings
+from .roles import ACTIVE, ROLE_OF
 from .store import GROUPS, Store
 
 STATIC = Path(__file__).parent / "static"
@@ -21,6 +25,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     previous: dict = {}
+    password = os.environ.get("DASHBOARD_PASSWORD", "")
+
+    @app.middleware("http")
+    async def login(request, call_next):
+        if password:
+            expected = "Basic " + base64.b64encode(f"swarm:{password}".encode()).decode()
+            given = request.headers.get("authorization", "")
+            if not secrets.compare_digest(given.encode(), expected.encode()):
+                return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="swarm"'})
+        return await call_next(request)
 
     async def nickname(agent_id: str) -> str:
         """Given out once and kept, so finished tasks still name a departed agent."""
@@ -91,8 +105,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             result = json.loads(data.get("result", "{}"))
             who = {role: data.get(role, "") for role in ("developer", "reviewer")}
             holder = data.get("owner", "").split(":")[0]
-            if data.get("status") in ("developing", "reviewing"):
-                who["developer" if data["status"] == "developing" else "reviewer"] = holder
+            working = {status: ROLE_OF[stage] for stage, status in ACTIVE.items()}
+            if role := working.get(data.get("status")):
+                who[role] = holder
             elif data.get("status") == "approved":
                 who["reviewer"] = who["reviewer"] or holder  # tasks from before this field
             rows.append(
@@ -102,7 +117,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "attempts": data.get("attempts"),
                     "developer": await person(who["developer"]),
                     "reviewer": await person(who["reviewer"]),
-                    "commit": result.get("commit", "")[:8],
+                    "commit": (data.get("commit") or result.get("commit", ""))[:8],
+                    "cost": f"${float(data['cost']):.3f}" if data.get("cost") else "",
                 }
             )
         return rows
@@ -128,10 +144,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/state")
     async def state():
-        usage = [
-            {"provider": key.rsplit(":", 1)[1], "tokens": await redis.hget(key, "tokens"), "cost": "n/a"}
-            async for key in redis.scan_iter(store.key("usage", "*"))
-        ]
+        usage = []
+        async for key in redis.scan_iter(store.key("usage", "*")):
+            data = await redis.hgetall(key)
+            usage.append(
+                {
+                    "provider": key.rsplit(":", 1)[1],
+                    "tokens": data.get("tokens"),
+                    # For subscriptions this is an API-price estimate, not a charge.
+                    "cost_estimate": f"${float(data['cost']):.3f}" if data.get("cost") else "n/a",
+                }
+            )
         return {
             "redis": [await server()],
             "limits": [row] if (row := await redis.hgetall(store.key("supervisor"))) else [],
@@ -139,6 +162,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "queues": await queues(),
             "tasks": await tasks(),
             "usage": usage,
+            "memory": [
+                {k: e[k] for k in ("name", "version", "kind", "value", "source")}
+                for e in await store.memory()
+            ],
             "activity": [
                 {"id": entry_id, **fields, "name": await nickname(fields.get("agent", ""))}
                 for entry_id, fields in await redis.xrevrange(store.key("activity"), count=30)

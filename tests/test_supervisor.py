@@ -3,6 +3,7 @@ import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
 
 from swarm.cli import submit
 from swarm.config import ROOT, Settings
@@ -52,7 +53,7 @@ def test_over_budget_starts_nothing_and_offers_extras_for_retirement():
 
 def test_supervisor_scales_up_and_cleans_up(env, tmp_path):  # noqa: F811
     config = tmp_path / "swarm.toml"
-    config.write_text((ROOT / "workers.toml").read_text())
+    config.write_text(Path(os.environ["SWARM_CONFIG"]).read_text())
     extra = {**os.environ, "SWARM_CONFIG": str(config), "SWARM_MOCK_DELAY": "3"}
 
     async def scenario():

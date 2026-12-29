@@ -1,18 +1,18 @@
-"""Git worktrees: one per task, stage and revision."""
+"""Git worktrees (one per task, stage and revision), checks and artifacts."""
 
 import os
 import shutil
 import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
-from .config import ROOT, Settings
-
-SAFE_ENV_NAMES = ("PATH", "HOME", "LANG", "TMPDIR")
+from .config import ROOT, SAFE_ENV, Settings
 
 
 def clean_env() -> dict[str, str]:
-    """Environment for subprocesses that run repository code: no provider keys."""
-    env = {name: os.environ[name] for name in SAFE_ENV_NAMES if name in os.environ}
+    """Environment for subprocesses that run repository code: no credentials."""
+    env = {name: os.environ[name] for name in SAFE_ENV if name in os.environ}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
@@ -37,7 +37,7 @@ def repo_path(settings: Settings) -> Path:
 
 
 def ensure_sample_repo(settings: Settings) -> str:
-    """Copy the sample project into its own repository and return the base commit."""
+    """Return the base commit, creating the sample project if there is no repository."""
     path = repo_path(settings)
     if not (path / ".git").exists():
         shutil.copytree(
@@ -49,7 +49,7 @@ def ensure_sample_repo(settings: Settings) -> str:
         git(path, "init", "-q", "-b", "main")
         git(path, "add", ".")
         git(path, "commit", "-q", "-m", "Sample invoice project")
-    return git(path, "rev-parse", "main")
+    return git(path, "rev-parse", "HEAD")
 
 
 def add_worktree(settings: Settings, name: str, commit: str) -> Path:
@@ -61,3 +61,63 @@ def add_worktree(settings: Settings, name: str, commit: str) -> Path:
     git(repo, "worktree", "prune")
     git(repo, "worktree", "add", "-q", "--detach", str(path), commit)
     return path
+
+
+def save_artifact(settings: Settings, task_id: str, name: str, text: str) -> str:
+    path = settings.home / "artifacts" / settings.prefix / task_id / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return str(path.relative_to(settings.home))
+
+
+def requirements_of(tree: Path) -> list[str]:
+    """Arguments for `uv pip install` that bring in the target's dependencies."""
+    if (tree / "requirements.txt").is_file():
+        return ["-r", "requirements.txt"]
+    if (tree / "pyproject.toml").is_file():
+        project = tomllib.loads((tree / "pyproject.toml").read_text()).get("project", {})
+        return project.get("dependencies", [])
+    return []
+
+
+def check_python(tree: Path, timeout: float) -> str:
+    """A per-task virtual environment when the target has dependencies.
+
+    Installing them runs third-party code: use the worker containers for any
+    repository you do not trust.
+    """
+    wanted = requirements_of(tree)
+    if not wanted:
+        return sys.executable
+    venv = tree.parent / f"{tree.name}.venv"
+    python = venv / "bin" / "python"
+    for command in (
+        ["uv", "venv", "-q", "--clear", str(venv)],
+        ["uv", "pip", "install", "-q", "--python", str(python), "pytest", "ruff", *wanted],
+    ):
+        subprocess.run(command, cwd=tree, env=clean_env(), capture_output=True, timeout=timeout, check=True)
+    return str(python)
+
+
+def run_checks(tree: Path, commands: list[list[str]], timeout: float = 300) -> tuple[bool, str]:
+    output = []
+    try:
+        python = check_python(tree, timeout)
+        for command in commands:
+            done = subprocess.run(
+                [python, "-m", *command],
+                cwd=tree,
+                env=clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            output.append(done.stdout[-1500:] + done.stderr[-500:])
+            if done.returncode:
+                return False, "\n".join(output)
+    except subprocess.TimeoutExpired:
+        return False, "checks timed out"
+    except subprocess.CalledProcessError as error:
+        return False, f"could not install dependencies: {error.stderr[-800:]!r}"
+    return True, "\n".join(output)

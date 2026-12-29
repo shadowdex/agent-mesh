@@ -5,7 +5,7 @@
 <title>Agent swarm</title>
 <style>
   :root { color-scheme: light dark; --line: #8886; --card: #8881;
-          --developer: #3b82f6; --reviewer: #a855f7; --live: #22c55e; --warn: #f59e0b; }
+          --developer: #3b82f6; --reviewer: #a855f7; --triage: #14b8a6; --security: #ef4444; --live: #22c55e; --warn: #f59e0b; }
   body { font: 14px system-ui, sans-serif; margin: 1.5rem auto; max-width: 76rem; padding: 0 1rem; }
   h1 { margin: 0 0 .25rem; }
   #summary { display: flex; flex-wrap: wrap; gap: .5rem; margin: .5rem 0 1rem; }
@@ -25,6 +25,7 @@
   .agent { display: flex; gap: .6rem; align-items: center; border-left: 5px solid var(--role); }
   .agent svg { flex: none; width: 38px; height: 38px; fill: var(--role); }
   .developer { --role: var(--developer); } .reviewer { --role: var(--reviewer); }
+  .triage { --role: var(--triage); } .security_reviewer { --role: var(--security); }
   .busy { border-color: var(--live); box-shadow: 0 0 0 3px #22c55e33; }
   .lost { opacity: .4; }
   path.link { fill: none; stroke: var(--line); stroke-width: 1.5; }
@@ -48,7 +49,8 @@
 <ul id="feed"></ul>
 <details><summary>Tables</summary><div id="tables"></div></details>
 <script>
-  const STAGE_OF = { developer: "develop", reviewer: "review" };
+  const STAGE_OF = { triage: "triage", developer: "develop", reviewer: "review", security_reviewer: "security" };
+  const STAGE_WORD = { triage: "triage", develop: "development", review: "review", security: "security review" };
   const nodes = new Map();          // node key -> element
   const links = new Map();          // "from|to" -> SVG path
   let lastEvent = null;
@@ -125,7 +127,7 @@
     rows.forEach(row => { const tr = element.insertRow(); columns.forEach(c => make("td", row[c] || (row[c] === 0 ? "0" : "–"), tr)); });
   }
   function sentence(e) {
-    const stage = e.stage === "develop" ? "development" : "review";
+    const stage = STAGE_WORD[e.stage];
     if (e.kind === "claimed") return `${e.name} started ${stage} of ${e.task}`;
     if (e.kind === "finished") return `${e.name} finished ${stage} of ${e.task}: ${e.status.replaceAll("_", " ")}`;
     if (e.kind === "rate_limited") return `${e.name} hit a rate limit on ${e.task}`;
@@ -137,7 +139,7 @@
     const show = (key, ...args) => { shown.add(key); node(key, ...args); };
     const queue = name => state.queues.find(q => q.queue === name) ?? {};
     const queues = document.getElementById("queues");
-    for (const [name, label] of [["develop", "To develop"], ["review", "To review"]]) {
+    for (const [name, label] of [["triage", "To triage"], ["develop", "To develop"], ["review", "To review"], ["security", "To audit"]]) {
       const q = queue(name);
       show("q:" + name, queues, [label, `${q.waiting ?? 0} waiting · ${q.in_progress ?? 0} in progress`], "");
     }
@@ -145,12 +147,12 @@
 
     const resources = document.getElementById("resources");
     const alive = state.agents.filter(a => a.status === "alive");
-    const models = [...new Set(alive.map(a => a.model))];
+    const models = [...new Set(alive.filter(a => a.role !== "reviewer").map(a => a.model))];
     for (const model of models) show("m:" + model, resources, ["Model: " + model, "provider"], "");
     show("r:git", resources, ["Git repository", "worktrees and commits"], "");
     show("r:checks", resources, ["Checks", "pytest and ruff"], "");
 
-    const order = { developer: 0, reviewer: 1 };
+    const order = { triage: 0, developer: 1, reviewer: 2, security_reviewer: 3 };
     alive.sort((a, b) => order[a.role] - order[b.role] || a.id.localeCompare(b.id));
     const box = document.getElementById("agents");
     for (const a of alive) {
@@ -161,10 +163,10 @@
     for (const [key, element] of nodes) if (!shown.has(key)) { element.remove(); nodes.delete(key); }
 
     for (const a of alive) {
-      const me = "a:" + a.id, busy = Boolean(a.task), developer = a.role === "developer";
+      const me = "a:" + a.id, busy = Boolean(a.task);
       drawn.add(link("q:" + STAGE_OF[a.role], me, busy));
       drawn.add(link(me, "r:git", busy));
-      drawn.add(developer ? link(me, "m:" + a.model, busy) : link(me, "r:checks", busy));
+      drawn.add(a.role === "reviewer" ? link(me, "r:checks", busy) : link(me, "m:" + a.model, busy));
     }
     for (const [key, path] of links) if (!drawn.has(key)) { path.remove(); links.delete(key); }
 

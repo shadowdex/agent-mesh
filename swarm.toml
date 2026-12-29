@@ -1,0 +1,74 @@
+# Committed settings. Secrets belong in .env (see .env.example, or run `swarm init`).
+
+[redis]
+url = "redis://127.0.0.1:6411/0"   # REDIS_PASSWORD from .env is added to this
+
+[dashboard]
+port = 8799
+
+# auth: "subscription" (your own CLI login) or "api_key".
+# provider: mock | claude | codex | gemini | grok
+# next: the only roles this one may hand work to. grants: see [grants.*].
+[workers.triage]
+provider = "mock"
+auth = "subscription"
+min = 0
+max = 1
+next = ["developer"]
+grants = []
+
+[workers.developer]
+provider = "mock"
+auth = "subscription"
+min = 1
+max = 3
+next = ["reviewer"]
+grants = []
+fallback_to_api_key = false   # opt in: after a rate limit, bill the API key instead
+
+[workers.reviewer]
+provider = "mock"             # reviews are pytest/ruff; no model is called
+auth = "subscription"
+min = 1
+max = 2
+next = ["developer", "security_reviewer"]
+grants = []
+
+[workers.security_reviewer]
+provider = "mock"
+auth = "subscription"
+min = 0
+max = 1
+next = ["developer"]
+grants = []
+
+# A grant names environment variables a role's agent may see. Values live in .env.
+[grants.github-read]
+env = ["GH_TOKEN"]
+[grants.gitlab-read]
+env = ["GITLAB_TOKEN"]
+[grants.mysql-read]
+env = ["MYSQL_READONLY_URL"]
+
+[checks]
+commands = [["pytest", "-q", "-p", "no:cacheprovider"], ["ruff", "check", "--no-cache", "."]]
+
+[budget]
+job_timeout_seconds = 900
+max_task_cost_usd = 2.0
+max_daily_cost_usd = 20.0     # only providers that report cost count towards this
+max_daily_model_calls = 200
+
+# Enforced by `swarm up` only. Percentages are of the whole machine.
+[limits]
+max_workers = 6
+idle_retire_seconds = 30
+retire_order = "newest"
+soft_cpu_percent = 50
+soft_memory_percent = 25
+resume_below_cpu_percent = 40
+resume_below_memory_percent = 20
+on_hard_limit = "requeue_newest"
+hard_cpu_percent = 75
+hard_memory_percent = 35
+hard_samples = 3
