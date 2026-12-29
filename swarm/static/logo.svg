@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1149 526" width="1149" height="526" role="img" aria-labelledby="title">
+  <title id="title">Agent Mesh</title>
+  <style>@media (prefers-color-scheme: dark) { g { fill: #fff } }</style>
+  <g fill="#101010">
+    <path fill-rule="evenodd" d="M0 526 226 0H401L651 526H491L439 412H198L150 526ZM240 293H388L313 123Z"/>
+    <path d="M427 0H560L764 386 980 0H1149V526H1018V171L817 526H680Z"/>
+  </g>
+</svg>

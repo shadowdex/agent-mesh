@@ -1,4 +1,4 @@
-"""All Redis access. State changes that must not be split are Lua scripts."""
+"""All Redis access. State changes that must not be split are in lua.py."""
 
 import json
 import re
@@ -7,9 +7,10 @@ import time
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
-from .config import Settings
-from .models import Job, Result
-from .roles import ROLE_OF
+from . import lua
+from .config import Settings, load_config
+from .models import Job, Outcome
+from .roles import active_status, agent_field, all_stages, role_of
 
 GROUPS = {
     "triage": "triagers",
@@ -17,82 +18,31 @@ GROUPS = {
     "review": "reviewers",
     "security": "security-reviewers",
 }
+WEEK = 7 * 86400
 
-# KEYS: task. ARGV: done field, owner token.
-BEGIN = """
-if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
-if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then return 0 end
-redis.call('HSET', KEYS[1], 'owner', ARGV[2])
-return redis.call('HINCRBY', KEYS[1], 'attempts', 1)
-"""
+# Enough for days of retries during a rate limit.
+LONGEST_HISTORY = 1000
 
-# Save a result and enqueue the follow-up together, only if we still own the task.
-# KEYS: task, follow-up stream. ARGV: owner, done field, result, status, follow-up job or '', role field, agent id.
-FINISH = """
-if redis.call('HGET', KEYS[1], 'owner') ~= ARGV[1] then return 0 end
-if redis.call('HEXISTS', KEYS[1], ARGV[2]) == 1 then return 0 end
-redis.call('HSET', KEYS[1], ARGV[2], ARGV[3], 'status', ARGV[4], 'result', ARGV[3], 'attempts', 0)
-redis.call('HSET', KEYS[1], ARGV[6], ARGV[7])
-if ARGV[5] ~= '' then redis.call('XADD', KEYS[2], '*', 'job', ARGV[5]) end
-return 1
-"""
 
-# Reset the idle time of our own entry, unless another worker has taken the task.
-# KEYS: task, stream. ARGV: owner, group, consumer, entry id.
-TOUCH = """
-if redis.call('HGET', KEYS[1], 'owner') ~= ARGV[1] then return 0 end
-redis.call('XCLAIM', KEYS[2], ARGV[2], ARGV[3], 0, ARGV[4], 'JUSTID')
-return 1
-"""
+def group_of(stage: str) -> str:
+    return GROUPS.get(stage, f"{stage}-workers")
 
-# Park a rate-limited job and give the attempt back.
-# KEYS: task, scheduled set, stream. ARGV: owner, due time, member, group, entry id, status.
-DEFER = """
-if redis.call('HGET', KEYS[1], 'owner') ~= ARGV[1] then return 0 end
-redis.call('ZADD', KEYS[2], ARGV[2], ARGV[3])
-redis.call('HINCRBY', KEYS[1], 'attempts', -1)
-redis.call('HSET', KEYS[1], 'status', ARGV[6])
-redis.call('XACK', KEYS[3], ARGV[4], ARGV[5])
-return 1
-"""
 
-# Put back the job of a worker that was stopped, without costing an attempt.
-# KEYS: task, stream. ARGV: agent id, done field, job, group, entry id.
-REQUEUE = """
-local owner = redis.call('HGET', KEYS[1], 'owner') or ''
-if string.sub(owner, 1, #ARGV[1] + 1) ~= ARGV[1] .. ':' then return 0 end
-if redis.call('HEXISTS', KEYS[1], ARGV[2]) == 1 then return 0 end
-redis.call('XADD', KEYS[2], '*', 'job', ARGV[3])
-redis.call('HINCRBY', KEYS[1], 'attempts', -1)
-redis.call('HSET', KEYS[1], 'status', 'queued', 'owner', '')
-redis.call('XACK', KEYS[2], ARGV[4], ARGV[5])
-return 1
-"""
+def done_field(job: Job) -> str:
+    return f"done:{job.stage}:{job.revision}"
 
-# Versions are never overwritten. KEYS: index, counters. ARGV: name, payload, key stem.
-REMEMBER = """
-local version = redis.call('HINCRBY', KEYS[2], ARGV[1], 1)
-redis.call('SET', ARGV[3] .. ':' .. version, ARGV[2])
-redis.call('HSET', KEYS[1], ARGV[1], version)
-return version
-"""
 
-# KEYS: scheduled set. ARGV: now.
-PROMOTE = """
-local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 10)
-for _, member in ipairs(due) do
-  local item = cjson.decode(member)
-  redis.call('XADD', item.stream, '*', 'job', item.job)
-  redis.call('ZREM', KEYS[1], member)
-end
-return #due
-"""
+def agent_of(owner: str) -> str:
+    """The agent id inside an owner token."""
+    return owner.split(":")[0]
 
 
 class Store:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.redis = Redis.from_url(settings.redis_url, decode_responses=True)
+
+    # ---- names
 
     def key(self, *parts: str) -> str:
         return ":".join((self.settings.prefix, *parts))
@@ -103,183 +53,267 @@ class Store:
     def task_key(self, task_id: str) -> str:
         return self.key("task", task_id)
 
+    def day_key(self) -> str:
+        return self.key("spend", time.strftime("%Y-%m-%d"))
+
+    # ---- tasks
+
     async def ensure_groups(self) -> None:
-        for stage, group in GROUPS.items():
+        for stage in all_stages(load_config()["workers"]):
             try:
-                await self.redis.xgroup_create(self.stream(stage), group, id="0", mkstream=True)
+                await self.redis.xgroup_create(
+                    self.stream(stage), group_of(stage), id="0", mkstream=True
+                )
             except ResponseError as error:
                 if "BUSYGROUP" not in str(error):
                     raise
 
     async def submit(
-        self, task_id: str, description: str, base: str, stage: str, **extra: str
+        self,
+        task_id: str,
+        description: str,
+        base: str,
+        stage: str,
+        **extra: str,
     ) -> None:
         job = Job(task_id=task_id, stage=stage, revision=0)
+        task = {
+            "description": description,
+            "base": base,
+            "status": "queued",
+            "stage": stage,
+            "attempts": 0,
+            "created": time.time(),
+        }
         await self.ensure_groups()
         async with self.redis.pipeline(transaction=True) as pipe:
-            pipe.hset(
-                self.task_key(task_id),
-                mapping={"description": description, "base": base, "status": "queued", "attempts": 0}
-                | extra,
-            )
+            pipe.hset(self.task_key(task_id), mapping=task | extra)
             pipe.sadd(self.key("tasks"), task_id)
             pipe.xadd(self.stream(stage), {"job": job.model_dump_json()})
             await pipe.execute()
+        await self.emit("created", task=task_id, to=stage)
 
     async def task(self, task_id: str) -> dict:
         return await self.redis.hgetall(self.task_key(task_id))
 
-    @staticmethod
-    def done_field(job: Job) -> str:
-        return f"done:{job.stage}:{job.revision}"
+    # ---- one job, from claim to acknowledgement
+
+    async def claim(
+        self, stage: str, consumer: str, block_ms: int = 500
+    ) -> tuple[str, dict] | None:
+        """Take over an abandoned job first, otherwise read a new one."""
+        stream, group = self.stream(stage), group_of(stage)
+        claimed = await self.redis.xautoclaim(
+            stream,
+            group,
+            consumer,
+            min_idle_time=self.settings.idle_ms,
+            start_id="0-0",
+            count=1,
+        )
+        if claimed[1]:
+            return claimed[1][0]
+        new = await self.redis.xreadgroup(
+            group, consumer, {stream: ">"}, count=1, block=block_ms
+        )
+        return new[0][1][0] if new else None
 
     async def begin(self, job: Job, owner: str) -> int:
-        """Attempt number, 0 if already done, -1 if the task does not exist."""
-        return await self.redis.eval(BEGIN, 1, self.task_key(job.task_id), self.done_field(job), owner)
+        """Attempt number, 0 if already done, -1 if there is no such task."""
+        return await self.redis.eval(
+            lua.BEGIN,
+            1,
+            self.task_key(job.task_id),
+            done_field(job),
+            owner,
+            active_status(job.stage),
+            job.stage,
+        )
 
-    async def finish(
-        self, job: Job, owner: str, result: Result, status: str, follow_up: Job | None
+    async def touch(
+        self, job: Job, owner: str, consumer: str, entry_id: str
     ) -> bool:
-        return bool(
-            await self.redis.eval(
-                FINISH,
-                2,
-                self.task_key(job.task_id),
-                self.stream(follow_up.stage if follow_up else job.stage),
-                owner,
-                self.done_field(job),
-                result.model_dump_json(),
-                status,
-                follow_up.model_dump_json() if follow_up else "",
-                ROLE_OF[job.stage],
-                owner.split(":")[0],
-            )
+        touched = await self.redis.eval(
+            lua.TOUCH,
+            2,
+            self.task_key(job.task_id),
+            self.stream(job.stage),
+            owner,
+            group_of(job.stage),
+            consumer,
+            entry_id,
         )
+        return bool(touched)
 
-    async def touch(self, job: Job, owner: str, consumer: str, entry_id: str) -> bool:
-        return bool(
-            await self.redis.eval(
-                TOUCH,
-                2,
-                self.task_key(job.task_id),
-                self.stream(job.stage),
-                owner,
-                GROUPS[job.stage],
-                consumer,
-                entry_id,
-            )
+    async def finish(self, job: Job, owner: str, outcome: Outcome) -> bool:
+        """Save everything about a step. False if someone else owns it now."""
+        next_job = outcome.follow_up
+        fields = outcome.fields | {
+            agent_field(role_of(job.stage)): agent_of(owner),
+            "stage": next_job.stage if next_job else "",
+            "error": "",
+        }
+        saved = await self.redis.eval(
+            lua.FINISH,
+            2,
+            self.task_key(job.task_id),
+            self.stream(next_job.stage if next_job else job.stage),
+            owner,
+            done_field(job),
+            outcome.result.model_dump_json(),
+            outcome.status,
+            next_job.model_dump_json() if next_job else "",
+            *(part for pair in fields.items() for part in pair),
         )
+        return bool(saved)
 
     async def defer(
-        self, job: Job, owner: str, entry_id: str, delay: float, status: str = "rate_limited"
+        self, job: Job, owner: str, entry_id: str, delay: float, status: str
     ) -> bool:
         stream = self.stream(job.stage)
-        member = json.dumps({"stream": stream, "job": job.model_dump_json()})
-        return bool(
-            await self.redis.eval(
-                DEFER,
-                3,
-                self.task_key(job.task_id),
-                self.key("tasks", "scheduled"),
-                stream,
-                owner,
-                time.time() + delay,
-                member,
-                GROUPS[job.stage],
-                entry_id,
-                status,
-            )
+        member = {"stream": stream, "job": job.model_dump_json()}
+        deferred = await self.redis.eval(
+            lua.DEFER,
+            3,
+            self.task_key(job.task_id),
+            self.key("tasks", "scheduled"),
+            stream,
+            owner,
+            time.time() + delay,
+            json.dumps(member),
+            group_of(job.stage),
+            entry_id,
+            status,
         )
+        return bool(deferred)
+
+    async def promote_due(self) -> int:
+        """Queue the deferred jobs whose time has come."""
+        scheduled = self.key("tasks", "scheduled")
+        return await self.redis.eval(lua.PROMOTE, 1, scheduled, time.time())
 
     async def requeue(self, job: Job, agent_id: str, entry_id: str) -> bool:
-        """Only call once the worker is dead, so its state can no longer change."""
-        return bool(
-            await self.redis.eval(
-                REQUEUE,
-                2,
-                self.task_key(job.task_id),
-                self.stream(job.stage),
-                agent_id,
-                self.done_field(job),
-                job.model_dump_json(),
-                GROUPS[job.stage],
-                entry_id,
-            )
+        """Only once the worker is dead, so its state can no longer change."""
+        requeued = await self.redis.eval(
+            lua.REQUEUE,
+            2,
+            self.task_key(job.task_id),
+            self.stream(job.stage),
+            agent_id,
+            done_field(job),
+            job.model_dump_json(),
+            group_of(job.stage),
+            entry_id,
         )
+        return bool(requeued)
 
-    async def remember(self, name: str, value: str, source: str, kind: str = "hypothesis") -> int:
+    async def ack(self, stage: str, entry_id: str) -> None:
+        await self.redis.xack(self.stream(stage), group_of(stage), entry_id)
+
+    async def bury(self, stage: str, entry_id: str, fields: dict) -> None:
+        """Set aside a job nobody can read."""
+        dead = self.key("tasks", "dead")
+        await self.redis.xadd(dead, {"entry": entry_id, **fields})
+        await self.ack(stage, entry_id)
+
+    # ---- agents
+
+    async def is_alive(self, agent_id: str) -> bool:
+        key = self.key("agent", agent_id)
+        return bool(await self.redis.exists(f"{key}:heartbeat"))
+
+    async def forget_agent(self, agent_id: str) -> None:
+        key = self.key("agent", agent_id)
+        await self.redis.delete(key, f"{key}:heartbeat")
+        await self.redis.srem(self.key("agents"), agent_id)
+
+    # ---- shared memory
+
+    async def remember(
+        self, name: str, value: str, source: str, kind: str = "hypothesis"
+    ) -> int:
         name = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")[:64]
         if not name:
             return 0
-        payload = json.dumps(
-            {"value": value[:2000], "source": source, "kind": kind, "at": int(time.time())}
-        )
+        entry = {
+            "value": value[:2000],
+            "source": source,
+            "kind": kind,
+            "at": int(time.time()),
+        }
         return await self.redis.eval(
-            REMEMBER,
+            lua.REMEMBER,
             2,
             self.key("memory"),
             self.key("memory-versions"),
             name,
-            payload,
+            json.dumps(entry),
             self.key("memory", name),
+            kind,
         )
 
-    async def recall(self, name: str, version: int | None = None) -> dict | None:
+    async def recall(
+        self, name: str, version: int | None = None
+    ) -> dict | None:
         version = version or await self.redis.hget(self.key("memory"), name)
-        raw = await self.redis.get(self.key("memory", name, str(version))) if version else None
-        return {"name": name, "version": int(version), **json.loads(raw)} if raw else None
+        if not version:
+            return None
+        raw = await self.redis.get(self.key("memory", name, str(version)))
+        if not raw:
+            return None
+        return {"name": name, "version": int(version), **json.loads(raw)}
 
     async def memory(self) -> list[dict]:
         names = sorted(await self.redis.hkeys(self.key("memory")))
-        return [await self.recall(name) for name in names]
+        found = [await self.recall(name) for name in names]
+        return [entry for entry in found if entry]
 
     async def memory_context(self) -> str:
-        """Facts a person verified come first; the rest is labelled as unverified."""
-        entries = sorted(await self.memory(), key=lambda e: (e["kind"] != "fact", -e["at"]))[:20]
-        return "\n".join(
-            f"[{'verified' if e['kind'] == 'fact' else 'unverified'}] {e['name']}: {e['value']}"
-            for e in entries
-        )
+        """Verified facts first; the rest is labelled as unverified."""
 
-    def day_key(self) -> str:
-        return self.key("spend", time.strftime("%Y-%m-%d"))
+        def rank(entry: dict) -> tuple:
+            return entry["kind"] != "fact", -entry["at"]
+
+        def line(entry: dict) -> str:
+            known = "verified" if entry["kind"] == "fact" else "unverified"
+            return f"[{known}] {entry['name']}: {entry['value']}"
+
+        entries = sorted(await self.memory(), key=rank)[:20]
+        return "\n".join(map(line, entries))
+
+    # ---- spending
 
     async def spent_today(self) -> tuple[float, int]:
         data = await self.redis.hgetall(self.day_key())
         return float(data.get("cost", 0)), int(data.get("calls", 0))
 
-    async def record_call(self, task_id: str, provider: str, tokens: int, cost: float | None) -> None:
+    async def record_call(
+        self, task_id: str, provider: str, tokens: int, cost: float | None
+    ) -> None:
+        day, usage = self.day_key(), self.key("usage", provider)
         async with self.redis.pipeline(transaction=True) as pipe:
-            pipe.hincrby(self.day_key(), "calls", 1)
-            pipe.hincrby(self.key("usage", provider), "tokens", tokens)
+            pipe.hincrby(day, "calls", 1)
+            pipe.hincrby(usage, "tokens", tokens)
             if cost is not None:
-                pipe.hincrbyfloat(self.day_key(), "cost", cost)
-                pipe.hincrbyfloat(self.key("usage", provider), "cost", cost)
-                pipe.hincrbyfloat(self.task_key(task_id), "cost", cost)
-            pipe.expire(self.day_key(), 7 * 86400)
+                for key in (day, usage, self.task_key(task_id)):
+                    pipe.hincrbyfloat(key, "cost", cost)
+            pipe.expire(day, WEEK)
             await pipe.execute()
 
+    # ---- activity
+
     async def emit(self, kind: str, **fields: str) -> None:
-        """Recent activity, for the dashboard only. Nothing depends on it."""
+        """Activity and task history, for the dashboard only."""
+        event = {"kind": kind, **fields}
         await self.redis.xadd(
-            self.key("activity"), {"kind": kind, **fields}, maxlen=200, approximate=True
+            self.key("activity"), event, maxlen=200, approximate=True
         )
+        if task := fields.get("task"):
+            key = self.key("history", task)
+            entry = json.dumps({"at": time.time(), **event})
+            await self.redis.rpush(key, entry)
+            await self.redis.ltrim(key, -LONGEST_HISTORY, -1)
 
-    async def promote_due(self) -> int:
-        return await self.redis.eval(PROMOTE, 1, self.key("tasks", "scheduled"), time.time())
-
-    async def claim(self, stage: str, consumer: str, block_ms: int = 500) -> tuple[str, dict] | None:
-        """Take over an abandoned job first, otherwise read a new one."""
-        stream, group = self.stream(stage), GROUPS[stage]
-        claimed = await self.redis.xautoclaim(
-            stream, group, consumer, min_idle_time=self.settings.idle_ms, start_id="0-0", count=1
-        )
-        if claimed[1]:
-            return claimed[1][0]
-        new = await self.redis.xreadgroup(group, consumer, {stream: ">"}, count=1, block=block_ms)
-        if not new:
-            return None
-        return new[0][1][0]
-
-    async def ack(self, stage: str, entry_id: str) -> None:
-        await self.redis.xack(self.stream(stage), GROUPS[stage], entry_id)
+    async def history(self, task_id: str) -> list[dict]:
+        key = self.key("history", task_id)
+        return [json.loads(e) for e in await self.redis.lrange(key, 0, -1)]

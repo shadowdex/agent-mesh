@@ -1,14 +1,13 @@
 import asyncio
+import os
 
 import pytest
-from fastapi.testclient import TestClient
 
-from swarm import forge, preflight, repo, tasks
-from swarm.config import Settings
-from swarm.dashboard import create_app
-from tests.conftest import write_config
+from swarm import disk, forge, preflight, repo, tasks
+from swarm.config import Settings, reload_dotenv
+from swarm.store import Store
+from tests.helpers import HEADERS, client, wait_for, write_config
 from tests.test_features import FakeForge
-from tests.test_recovery import env, wait_for  # noqa: F401  (env is a fixture)
 
 
 def project(tmp_path, name="app"):
@@ -21,7 +20,9 @@ def project(tmp_path, name="app"):
     return path
 
 
-def test_each_repository_has_its_own_copy_and_stays_current(env, tmp_path, base_config):  # noqa: F811
+def test_each_repository_has_its_own_copy_and_stays_current(
+    env, tmp_path, base_config
+):
     source = project(tmp_path)
     write_config(base_config, repositories={"app": {"path": str(source)}})
     settings = Settings()
@@ -32,63 +33,175 @@ def test_each_repository_has_its_own_copy_and_stays_current(env, tmp_path, base_
     assert (repo.repo_path(settings, directory) / "hello.py").is_file()
 
     repo.git(source, "commit", "-q", "--allow-empty", "-m", "second")
-    assert tasks.checkout(settings, "app")[0] == repo.git(source, "rev-parse", "HEAD")
+    newest = repo.git(source, "rev-parse", "HEAD")
+    assert tasks.checkout(settings, "app")[0] == newest
 
 
-def test_import_after_the_sample_uses_the_imported_project(env, tmp_path):  # noqa: F811
+def test_import_after_the_sample_uses_the_imported_project(env, tmp_path):
     async def scenario():
         settings = Settings()
         repo.ensure_sample_repo(settings)
         source = project(tmp_path)
-        [task_id] = await forge.import_issues(settings, FakeForge(source), "acme/app", "swarm")
-        task = await tasks.Store(settings).task(task_id)
+        fake = FakeForge(source)
+        [task_id] = await forge.import_issues(
+            settings, fake, "acme/app", "swarm"
+        )
+        task = await Store(settings).task(task_id)
         assert task["base"] == repo.git(source, "rev-parse", "HEAD")
 
     asyncio.run(scenario())
 
 
-def test_publish_refuses_a_task_from_elsewhere(env):  # noqa: F811
+def test_an_issue_that_was_not_queued_can_be_imported_again(
+    env, tmp_path, monkeypatch
+):
+    async def broken(*_args, **_known):
+        raise RuntimeError("no")
+
+    async def scenario():
+        settings, fake = Settings(), FakeForge(project(tmp_path))
+        with monkeypatch.context() as patch:
+            patch.setattr(Store, "submit", broken)
+            with pytest.raises(RuntimeError):
+                await forge.import_issues(settings, fake, "acme/app", "swarm")
+        again = await forge.import_issues(settings, fake, "acme/app", "swarm")
+        assert len(again) == 1
+
+    asyncio.run(scenario())
+
+
+def test_publish_refuses_a_task_from_elsewhere(env):
     async def scenario():
         settings = Settings()
+        store = Store(settings)
         task_id, _ = await tasks.create(settings, "fix")
-        await tasks.Store(settings).redis.hset(f"{settings.prefix}:task:{task_id}", "status", "approved")
+        key = store.task_key(task_id)
+        await store.redis.hset(key, "status", "approved")
         with pytest.raises(RuntimeError, match="not created from"):
             await forge.publish(settings, FakeForge(None), "acme/app", task_id)
 
     asyncio.run(scenario())
 
 
-def test_failed_check_queues_nothing(env, base_config):  # noqa: F811
+def test_failed_check_queues_nothing(env, base_config):
     write_config(base_config, workers__developer__grants=["github-read"])
 
     async def scenario():
         settings = Settings()
+        store = Store(settings)
         with pytest.raises(tasks.ChecksFailed) as failed:
             await tasks.create(settings, "fix")
-        assert any(r["service"] == "grant: GH_TOKEN" and r["status"] == "fail" for r in failed.value.checks)
-        assert not await tasks.Store(settings).redis.smembers(f"{settings.prefix}:tasks")
+        checks = {r["service"]: r["status"] for r in failed.value.checks}
+        assert checks["grant: GH_TOKEN"] == "fail"
+        assert not await store.redis.smembers(store.key("tasks"))
 
     asyncio.run(scenario())
 
 
 def test_rejected_token_is_reported_without_the_token(monkeypatch):
-    monkeypatch.setattr(preflight, "http_check", lambda url, headers: ("fail", "refused"))
+    def refuse(_url, _headers):
+        return "fail", "refused"
+
+    monkeypatch.setattr(preflight, "http_check", refuse)
     monkeypatch.setenv("GH_TOKEN", "secret-value")
     status, detail = preflight.grant_check("GH_TOKEN")
     assert status == "fail" and "secret-value" not in detail
 
 
-def test_dashboard_creates_a_task(env, monkeypatch):  # noqa: F811
+def test_dashboard_creates_a_task(env, monkeypatch):
     monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
     env("developer")
     env("reviewer")
-    with TestClient(create_app(Settings()), base_url="http://127.0.0.1") as client:
-        body = {"description": "Fix half-cent rounding in line_total"}
-        assert client.post("/api/tasks", json=body).status_code == 403  # cross-site form or fetch
-        assert client.post("/api/tasks", json={}, headers={"x-swarm": "1"}).status_code == 422
-        unknown = {**body, "repository": "nope"}
-        assert client.post("/api/tasks", json=unknown, headers={"x-swarm": "1"}).status_code == 400
-        made = client.post("/api/tasks", json=body, headers={"x-swarm": "1"})
+    body = {"description": "Fix half-cent rounding in line_total"}
+    with client() as http:
+
+        def post(data, headers=HEADERS):
+            return http.post("/api/tasks", json=data, headers=headers)
+
+        # As another site's form or script would send it.
+        assert post(body, {}).status_code == 403
+        assert post({}).status_code == 422
+        assert post(body | {"repository": "nope"}).status_code == 400
+        made = post(body)
         assert made.status_code == 200
-        task_id = made.json()["task_id"]
-    asyncio.run(wait_for(task_id, "approved"))
+    asyncio.run(wait_for(made.json()["task_id"], "approved"))
+
+
+def test_new_tasks_follow_the_branch_checked_out(env, tmp_path, base_config):
+    source = project(tmp_path)
+    write_config(base_config, repositories={"app": {"path": str(source)}})
+    tasks.checkout(Settings(), "app")
+    repo.git(source, "checkout", "-q", "-b", "other")
+    repo.git(source, "commit", "-q", "--allow-empty", "-m", "on other")
+    newest = repo.git(source, "rev-parse", "HEAD")
+    assert tasks.checkout(Settings(), "app")[0] == newest
+    assert disk.repository_list(Settings())[-1]["branch"] == "other"
+
+
+def test_the_diff_shown_is_the_whole_patch(env):
+    settings = Settings()
+    base = repo.ensure_sample_repo(settings)
+    path = repo.repo_path(settings)
+    (path / "invoice.py").write_text("x = 1\n")
+    repo.git(path, "commit", "-q", "-a", "-m", "work")
+    repo.git(path, "commit", "-q", "--allow-empty", "-m", "nothing to add")
+    commit = repo.git(path, "rev-parse", "HEAD")
+    assert "invoice.py" in disk.diff(settings, "", base, commit)
+
+
+def test_a_folder_inside_a_repository_is_refused(tmp_path):
+    source = project(tmp_path)
+    (source / "part").mkdir(exist_ok=True)
+    assert preflight.repository_check({"path": str(source)})[0] == "ok"
+    inside = {"path": str(source / "part")}
+    assert preflight.repository_check(inside)[0] == "fail"
+
+
+def test_a_package_under_src_can_be_imported(tmp_path):
+    (tmp_path / "src" / "mypkg").mkdir(parents=True)
+    (tmp_path / "src" / "mypkg" / "__init__.py").write_text("x = 1\n")
+    test = "from mypkg import x\n\n\ndef test_x():\n    assert x\n"
+    (tmp_path / "test_x.py").write_text(test)
+    assert repo.run_checks(tmp_path, [["pytest", "-q"]])[0]
+
+
+def test_a_deleted_branch_does_not_block_later_tasks(
+    env, tmp_path, base_config
+):
+    source = project(tmp_path)
+    write_config(base_config, repositories={"app": {"path": str(source)}})
+    repo.git(source, "branch", "fix")
+    tasks.checkout(Settings(), "app")
+    repo.git(source, "branch", "-D", "fix")
+    repo.git(source, "branch", "fix/a")
+    assert tasks.checkout(Settings(), "app")[0]
+
+
+def test_a_task_needs_a_description(base_config):
+    with pytest.raises(ValueError, match="describe the task"):
+        asyncio.run(tasks.create(Settings(), " \n ", checks=False))
+
+
+def test_imported_projects_keep_their_configured_name(base_config):
+    known = {"api": {"forge": "github", "project": "acme/api"}}
+    write_config(base_config, repositories=known)
+    assert forge.configured_name("github", "acme/api") == "api"
+    assert forge.configured_name("gitlab", "acme/api") == ""
+
+
+def test_a_token_for_agents_does_not_replace_your_login(files):
+    _, dotenv = files
+    dotenv.write_text("GH_TOKEN=for-agents\n")
+    reload_dotenv()
+    show = ["sh", "-c", "echo ${GH_TOKEN:-none}"]
+    assert os.environ["GH_TOKEN"] == "for-agents"
+    assert forge.run(show).strip() == "none"
+
+
+def test_a_repository_between_branches_is_explained(env, tmp_path, base_config):
+    source = project(tmp_path)
+    write_config(base_config, repositories={"app": {"path": str(source)}})
+    repo.git(source, "commit", "-q", "--allow-empty", "-m", "second")
+    repo.git(source, "checkout", "-q", "HEAD~1")
+    with pytest.raises(RuntimeError, match="not on a branch"):
+        tasks.checkout(Settings(), "app")

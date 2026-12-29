@@ -1,8 +1,16 @@
 services:
   redis:
     image: redis:8@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction",
-              "--maxmemory", "256mb", "--requirepass", "${REDIS_PASSWORD:?run: uv run swarm init}"]
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory-policy
+      - noeviction
+      - --maxmemory
+      - 256mb
+      - --requirepass
+      - "${REDIS_PASSWORD:?run: uv run swarm init}"
     environment:
       REDISCLI_AUTH: ${REDIS_PASSWORD}
     cpus: 1
@@ -13,20 +21,27 @@ services:
       test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 2s
       retries: 15
+    # Back after a reboot, unless you stopped it yourself.
+    restart: unless-stopped
 
   redisinsight:
     image: redis/redisinsight@sha256:5a3015f1e220c8e3ffe9c4cab0677e118880a885ca584244fcc8c90a74b0e13f
     ports: ["127.0.0.1:5541:5540"]
     depends_on: [redis]
+    restart: unless-stopped
 
   triage:
     profiles: [workers]
-    build: {context: ., dockerfile: docker/Dockerfile, target: "${TRIAGE_IMAGE:-worker-mock}"}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: "${TRIAGE_IMAGE:-worker-mock}"
     command: ["worker", "triage"]
     depends_on: {redis: {condition: service_healthy}}
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
     volumes: ["swarm-data:/data"]
     cpus: 1
     mem_limit: 1g
@@ -37,7 +52,10 @@ services:
 
   developer:
     profiles: [workers]
-    build: {context: ., dockerfile: docker/Dockerfile, target: "${DEVELOPER_IMAGE:-worker-mock}"}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: "${DEVELOPER_IMAGE:-worker-mock}"
     command: ["worker", "developer"]
     depends_on: {redis: {condition: service_healthy}}
     environment:
@@ -54,7 +72,10 @@ services:
 
   reviewer:
     profiles: [workers]
-    build: {context: ., dockerfile: docker/Dockerfile, target: "${REVIEWER_IMAGE:-worker-mock}"}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: "${REVIEWER_IMAGE:-worker-mock}"
     command: ["worker", "reviewer"]
     depends_on: {redis: {condition: service_healthy}}
     environment:
@@ -69,7 +90,10 @@ services:
 
   security-reviewer:
     profiles: [workers]
-    build: {context: ., dockerfile: docker/Dockerfile, target: "${SECURITY_IMAGE:-worker-mock}"}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: "${SECURITY_IMAGE:-worker-mock}"
     command: ["worker", "security_reviewer"]
     depends_on: {redis: {condition: service_healthy}}
     environment:

@@ -1,209 +1,250 @@
-"""Monitoring page and new-task form. Bind to localhost: task data can contain code."""
+"""The dashboard's server. Binds to localhost: task data can contain code."""
 
+import asyncio
 import base64
 import json
 import os
 import secrets
-import time
 from pathlib import Path
 
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, ValidationError
+from redis.exceptions import RedisError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from . import config_editor, disk
 from . import tasks as task_factory
 from .config import Settings
-from .roles import ACTIVE, ROLE_OF
-from .store import GROUPS, Store
+from .snapshot import Snapshot
 
 STATIC = Path(__file__).parent / "static"
-NAMES = ["Ada", "Bix", "Cleo", "Dot", "Echo", "Fern", "Gus", "Hopper", "Iris", "Juno", "Kit", "Lumo", "Mika", "Nova", "Otto", "Pip", "Quill", "Remy", "Sol", "Tess", "Umi", "Vega", "Wren", "Zed"]
+# No inline or third-party scripts: task text shown on this page is untrusted.
+CSP = (
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; object-src 'none'; base-uri 'none'; "
+    "frame-ancestors 'none'"
+)
+NO_REDIS = "Redis is not reachable"
+UNREADABLE = (RedisError, OSError, ValueError, KeyError)
 
 
 class NewTask(BaseModel):
     description: str = Field("", max_length=8000)
     repository: str = Field(task_factory.SAMPLE, max_length=100)
     check_only: bool = False
+    role: str = Field("", max_length=30)  # empty: let triage decide
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
-    settings = settings or Settings()
-    store = Store(settings)
-    redis = store.redis
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
-    previous: dict = {}
-    password = os.environ.get("DASHBOARD_PASSWORD", "")
+def trouble(error: Exception) -> str:
+    """Why the state cannot be shown, on one line."""
+    if isinstance(error, (RedisError, OSError)):
+        return NO_REDIS
+    if isinstance(error, KeyError):
+        return f"swarm.toml: {error} is missing"
+    return " ".join(f"swarm.toml cannot be read: {error}".split())
+
+
+async def live(snapshot: Snapshot, request: Request | None, interval: float):
+    """Server-sent events: the whole state now, then again every interval."""
+    yield "retry: 2000\n\n"
+    while request is None or not await request.is_disconnected():
+        try:
+            state = json.dumps(await snapshot.state())
+            yield f"event: state\ndata: {state}\n\n"
+        except UNREADABLE as error:
+            yield f"event: unavailable\ndata: {trouble(error)}\n\n"
+        await asyncio.sleep(interval)
+
+
+def from_this_page(x_swarm: str) -> None:
+    """Refuse requests another web page made with the browser's saved login.
+
+    It cannot set this header without a CORS permission we never give.
+    """
+    if x_swarm != "1":
+        raise HTTPException(403, "missing X-Swarm header")
+
+
+async def in_thread(work, *args):
+    """Run blocking settings work; its errors are the user's to fix."""
+    try:
+        return await asyncio.to_thread(work, *args)
+    except config_editor.Stale as error:
+        raise HTTPException(409, str(error)) from None
+    except ValidationError as error:
+        first = error.errors(include_input=False, include_url=False)[0]
+        where = ".".join(map(str, first["loc"]))
+        message = ": ".join(filter(None, [where, first["msg"]]))
+        raise HTTPException(400, message) from None
+    except KeyError as error:
+        raise HTTPException(400, f"swarm.toml: {error} is missing") from None
+    except (ValueError, OSError, RuntimeError) as error:
+        raise HTTPException(400, str(error)) from None
+
+
+def add_security(app: FastAPI, password: str) -> None:
+    app.add_middleware(
+        TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"]
+    )
+    login = base64.b64encode(f"swarm:{password}".encode()).decode()
+    expected = f"Basic {login}".encode()
 
     @app.middleware("http")
-    async def login(request, call_next):
-        if password:
-            expected = "Basic " + base64.b64encode(f"swarm:{password}".encode()).decode()
-            given = request.headers.get("authorization", "")
-            if not secrets.compare_digest(given.encode(), expected.encode()):
-                return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="swarm"'})
-        return await call_next(request)
+    async def guard(request, call_next):
+        given = request.headers.get("authorization", "").encode()
+        if password and not secrets.compare_digest(given, expected):
+            ask = {"WWW-Authenticate": 'Basic realm="swarm"'}
+            return Response(status_code=401, headers=ask)
+        response = await call_next(request)
+        response.headers["content-security-policy"] = CSP
+        response.headers["x-content-type-options"] = "nosniff"
+        response.headers.setdefault("cache-control", "no-cache")
+        return response
 
-    async def nickname(agent_id: str) -> str:
-        """Given out once and kept, so finished tasks still name a departed agent."""
-        if not agent_id:
-            return ""
-        key = store.key("nicknames")
-        if name := await redis.hget(key, agent_id):
-            return name
-        n = await redis.incr(store.key("nicknames", "count")) - 1
-        name = NAMES[n % len(NAMES)] + (f" {n // len(NAMES) + 1}" if n >= len(NAMES) else "")
-        await redis.hsetnx(key, agent_id, name)
-        return await redis.hget(key, agent_id)
 
-    async def agents() -> list[dict]:
-        rows = []
-        for agent_id in sorted(await redis.smembers(store.key("agents"))):
-            key = store.key("agent", agent_id)
-            data = await redis.hgetall(key)
-            if not data:
-                await redis.srem(store.key("agents"), agent_id)  # expired registration
-                continue
-            alive = await redis.exists(f"{key}:heartbeat")
-            if not alive:
-                data["task"] = ""  # the Queues and Tasks panels show who holds it now
-            name = await nickname(agent_id)
-            status = "alive" if alive else "lost"
-            rows.append({"name": name, **data, "status": status, "id": agent_id})
-        return rows
-
-    async def queues() -> list[dict]:
-        rows = []
-        for stage, group in GROUPS.items():
-            stream = store.stream(stage)
-            if not await redis.exists(stream):
-                continue
-            for info in await redis.xinfo_groups(stream):
-                oldest = await redis.xpending_range(stream, group, min="-", max="+", count=1)
-                summary = await redis.xpending(stream, group)
-                holders = ", ".join(
-                    [f"{await nickname(c['name'])} ({c['pending']})" for c in summary["consumers"]]
-                )
-                rows.append(
-                    {
-                        "queue": stage,
-                        "owner_group": info["name"],
-                        "held_by": holders or None,
-                        "waiting": info.get("lag"),
-                        "in_progress": info["pending"],
-                        "oldest_idle_s": round(oldest[0]["time_since_delivered"] / 1000, 1)
-                        if oldest
-                        else 0,
-                    }
-                )
-        rows.append({"queue": "scheduled", "waiting": await redis.zcard(store.key("tasks", "scheduled"))})
-        rows.append({"queue": "dead", "waiting": await redis.xlen(store.key("tasks", "dead"))})
-        return rows
-
-    async def person(agent_id: str) -> str:
-        if not agent_id:
-            return ""
-        alive = await redis.exists(store.key("agent", agent_id) + ":heartbeat")
-        return await nickname(agent_id) + ("" if alive else " (stopped)")
-
-    async def tasks() -> list[dict]:
-        rows = []
-        for task_id in sorted(await redis.smembers(store.key("tasks")))[-50:]:
-            data = await store.task(task_id)
-            result = json.loads(data.get("result", "{}"))
-            who = {role: data.get(role, "") for role in ("developer", "reviewer")}
-            holder = data.get("owner", "").split(":")[0]
-            working = {status: ROLE_OF[stage] for stage, status in ACTIVE.items()}
-            if role := working.get(data.get("status")):
-                who[role] = holder
-            elif data.get("status") == "approved":
-                who["reviewer"] = who["reviewer"] or holder  # tasks from before this field
-            rows.append(
-                {
-                    "id": task_id,
-                    "status": data.get("status"),
-                    "repository": data.get("repository") or data.get("source") or "sample",
-                    "attempts": data.get("attempts"),
-                    "developer": await person(who["developer"]),
-                    "reviewer": await person(who["reviewer"]),
-                    "commit": (data.get("commit") or result.get("commit", ""))[:8],
-                    "cost": f"${float(data['cost']):.3f}" if data.get("cost") else "",
-                }
-            )
-        return rows
-
-    async def server() -> dict:
-        info = await redis.info()
-        now, cpu = time.monotonic(), info["used_cpu_sys"] + info["used_cpu_user"]
-        percent = None
-        if previous and now > previous["at"]:
-            percent = round(100 * (cpu - previous["cpu"]) / (now - previous["at"]), 1)
-        previous.update(at=now, cpu=cpu)
-        return {
-            "memory": info["used_memory_human"],
-            "cpu_percent": percent,
-            "clients": info["connected_clients"],
-            "ops_per_sec": info["instantaneous_ops_per_sec"],
-            "uptime_s": info["uptime_in_seconds"],
-        }
+def add_pages(app: FastAPI) -> None:
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
     @app.get("/")
     async def index():
         return FileResponse(STATIC / "index.html")
 
+    @app.get("/logo.svg")
+    async def logo():
+        return FileResponse(STATIC / "logo.svg", media_type="image/svg+xml")
+
+
+def add_settings(app: FastAPI, password: str) -> None:
+    def writable(x_swarm: str) -> None:
+        from_this_page(x_swarm)
+        if not password:
+            raise HTTPException(
+                403, "set DASHBOARD_PASSWORD (swarm init) to edit settings"
+            )
+
+    async def current() -> dict:
+        form = await in_thread(config_editor.read)
+        return {"editable": bool(password), **form}
+
+    @app.get("/api/config")
+    async def read_config():
+        return await current()
+
+    @app.post("/api/config")
+    async def save_config(
+        changes: config_editor.Changes, x_swarm: str = Header("")
+    ):
+        writable(x_swarm)
+        await in_thread(config_editor.save, changes)
+        return await current()
+
+    @app.post("/api/config/secret")
+    async def save_secret(request: Request, x_swarm: str = Header("")):
+        writable(x_swarm)
+        await in_thread(config_editor.set_secret, *await secret_in(request))
+        return await current()
+
+    @app.post("/api/config/test")
+    async def test_connection(
+        probe: config_editor.Probe, x_swarm: str = Header("")
+    ):
+        writable(x_swarm)
+        return {"checks": await in_thread(config_editor.test, probe)}
+
+
+async def secret_in(request: Request) -> tuple[str, str]:
+    """Parsed by hand: a validation error must never echo the value back."""
+    try:
+        body = await request.json()
+        name, value = body["name"], body["value"]
+    except (ValueError, KeyError, TypeError):
+        name = value = None
+    if not isinstance(name, str) or not isinstance(value, str):
+        raise HTTPException(400, "expected a name and a value")
+    return name, value
+
+
+def add_tasks(app: FastAPI, settings: Settings, snapshot: Snapshot) -> None:
     @app.get("/api/repositories")
-    async def repository_names():
-        return list(task_factory.repositories())
+    async def repositories():
+        return await in_thread(disk.repository_list, settings)
 
     @app.post("/api/tasks")
     async def new_task(body: NewTask, x_swarm: str = Header("")):
-        # Another web page cannot set this header without a CORS permission we never give,
-        # so it cannot create tasks with the browser's saved login.
-        if x_swarm != "1":
-            raise HTTPException(403, "missing X-Swarm header")
+        from_this_page(x_swarm)
         try:
-            if body.check_only:
-                return {"checks": await task_factory.check(settings, body.repository)}
-            if not body.description.strip():
-                raise HTTPException(422, "describe the task")
-            task_id, checks = await task_factory.create(
-                settings, body.description.strip(), body.repository
-            )
+            return await start_task(settings, body)
         except task_factory.ChecksFailed as failed:
             return JSONResponse({"checks": failed.checks}, status_code=409)
         except (ValueError, RuntimeError) as error:
             raise HTTPException(400, str(error)) from None
-        return {"task_id": task_id, "checks": checks}
+
+    @app.get("/api/tasks/{task_id}")
+    async def task_detail(task_id: str):
+        if found := await snapshot.detail(task_id):
+            return found
+        raise HTTPException(404, "no such task")
+
+
+async def start_task(settings: Settings, body: NewTask) -> dict:
+    if body.check_only:
+        return {"checks": await task_factory.check(settings, body.repository)}
+    description = body.description.strip()
+    if not description:
+        raise HTTPException(422, "describe the task")
+    task_id, checks = await task_factory.create(
+        settings, description, body.repository, role=body.role
+    )
+    return {"task_id": task_id, "checks": checks}
+
+
+def add_state(app: FastAPI, snapshot: Snapshot) -> None:
+    @app.exception_handler(RedisError)
+    async def no_redis(_request, _error):
+        return JSONResponse({"detail": NO_REDIS}, status_code=503)
 
     @app.get("/api/state")
     async def state():
-        usage = []
-        async for key in redis.scan_iter(store.key("usage", "*")):
-            data = await redis.hgetall(key)
-            usage.append(
-                {
-                    "provider": key.rsplit(":", 1)[1],
-                    "tokens": data.get("tokens"),
-                    # For subscriptions this is an API-price estimate, not a charge.
-                    "cost_estimate": f"${float(data['cost']):.3f}" if data.get("cost") else "n/a",
-                }
-            )
-        return {
-            "redis": [await server()],
-            "limits": [row] if (row := await redis.hgetall(store.key("supervisor"))) else [],
-            "agents": await agents(),
-            "queues": await queues(),
-            "tasks": await tasks(),
-            "usage": usage,
-            "memory": [
-                {k: e[k] for k in ("name", "version", "kind", "value", "source")}
-                for e in await store.memory()
-            ],
-            "activity": [
-                {"id": entry_id, **fields, "name": await nickname(fields.get("agent", ""))}
-                for entry_id, fields in await redis.xrevrange(store.key("activity"), count=30)
-            ],
-        }
+        try:
+            return await snapshot.state()
+        except UNREADABLE as error:
+            raise HTTPException(503, trouble(error)) from None
 
+    @app.get("/api/stream")
+    async def stream(request: Request):
+        return StreamingResponse(
+            live(snapshot, request, 1.0), media_type="text/event-stream"
+        )
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings()
+    snapshot = Snapshot(settings)
+    password = os.environ.get("DASHBOARD_PASSWORD", "")
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    add_security(app, password)
+    add_pages(app)
+    add_settings(app, password)
+    add_tasks(app, settings, snapshot)
+    add_state(app, snapshot)
     return app
+
+
+def serve(settings: Settings, port: int) -> None:
+    import uvicorn
+
+    uvicorn.run(
+        create_app(settings),
+        host="127.0.0.1",
+        port=port,
+        log_level="warning",
+        # Open live streams never end by themselves.
+        timeout_graceful_shutdown=2,
+    )

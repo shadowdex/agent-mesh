@@ -1,276 +1,212 @@
 <!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agent swarm</title>
-<style>
-  :root { color-scheme: light dark; --line: #8886; --card: #8881;
-          --developer: #3b82f6; --reviewer: #a855f7; --triage: #14b8a6; --security: #ef4444; --live: #22c55e; --warn: #f59e0b; }
-  body { font: 14px system-ui, sans-serif; margin: 1.5rem auto; max-width: 76rem; padding: 0 1rem; }
-  h1 { margin: 0 0 .25rem; }
-  #summary { display: flex; flex-wrap: wrap; gap: .5rem; margin: .5rem 0 1rem; }
-  .chip { border: 1px solid var(--line); border-radius: 99px; padding: .15rem .7rem; }
-  #error { color: #dc2626; margin: 0; }
-  #map { position: relative; display: grid; grid-template-columns: 13rem minmax(14rem, 1fr) 13rem; gap: 6rem; }
-  #links { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-  .column { display: flex; flex-direction: column; gap: 1rem; justify-content: center; }
-  .column > h2 { font-size: .75rem; text-transform: uppercase; opacity: .6; margin: 0; text-align: center; }
-  /* One column, so links never cross a card. */
-  #agents { display: flex; flex-direction: column; justify-content: center; gap: 1rem;
-            width: 100%; max-width: 17rem; justify-self: center; }
-  .node { border: 1px solid var(--line); border-radius: 12px; background: var(--card);
-          padding: .7rem .8rem; transition: border-color .3s, box-shadow .3s, opacity .3s; }
-  .node strong { display: block; font-size: 1rem; }
-  .node small { display: block; opacity: .7; }
-  .agent { display: flex; gap: .6rem; align-items: center; border-left: 5px solid var(--role); }
-  .agent svg { flex: none; width: 38px; height: 38px; fill: var(--role); }
-  .developer { --role: var(--developer); } .reviewer { --role: var(--reviewer); }
-  .triage { --role: var(--triage); } .security_reviewer { --role: var(--security); }
-  .busy { border-color: var(--live); box-shadow: 0 0 0 3px #22c55e33; }
-  .lost { opacity: .4; }
-  path.link { fill: none; stroke: var(--line); stroke-width: 1.5; }
-  path.active { stroke: var(--live); stroke-width: 2.5; stroke-dasharray: 7 6; animation: flow .8s linear infinite; }
-  @keyframes flow { to { stroke-dashoffset: -26; } }
-  @media (prefers-reduced-motion: reduce) { path.active { animation: none; } }
-  #feed { list-style: none; padding: 0; max-height: 11rem; overflow: auto; }
-  #new h3 { margin: 0 0 .4rem; }
-  #new { margin-bottom: 1.5rem; }
-  #description { box-sizing: border-box; width: 100%; font: inherit; padding: .5rem; }
-  .row { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; margin-top: .4rem; }
-  #checks { list-style: none; padding: 0; margin: .5rem 0 0; }
-  #checks .ok::before { content: "✓ "; color: var(--live); }
-  #checks .warn::before { content: "! "; color: var(--warn); }
-  #checks .fail::before { content: "✗ "; color: var(--security); }
-  table { border-collapse: collapse; width: 100%; margin-bottom: 1rem; }
-  th, td { text-align: left; padding: .25rem .5rem; border-bottom: 1px solid #8884; }
-</style>
-<h1>Agent swarm</h1>
-<p id="error"></p>
-<form id="new">
-  <h3>New task</h3>
-  <textarea id="description" rows="3" maxlength="8000" aria-label="Task description"
-            placeholder="Describe the change you want"></textarea>
-  <div class="row">
-    <label>Repository <select id="repository"></select></label>
-    <button id="create">Create task</button>
-    <button type="button" id="test">Check connections</button>
-    <span id="outcome" role="status"></span>
-  </div>
-  <ul id="checks"></ul>
-</form>
-<div id="summary"></div>
-<div id="map">
-  <svg id="links" aria-hidden="true"></svg>
-  <div class="column" id="queues"><h2>Queues</h2></div>
-  <div id="agents"></div>
-  <div class="column" id="resources"><h2>Resources</h2></div>
-</div>
-<h3>Activity</h3>
-<ul id="feed"></ul>
-<details><summary>Tables</summary><div id="tables"></div></details>
-<script>
-  const STAGE_OF = { triage: "triage", developer: "develop", reviewer: "review", security_reviewer: "security" };
-  const STAGE_WORD = { triage: "triage", develop: "development", review: "review", security: "security review" };
-  const nodes = new Map();          // node key -> element
-  const links = new Map();          // "from|to" -> SVG path
-  let lastEvent = null;
-  const svg = document.getElementById("links");
-  const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+<html lang="en" data-floor="blue">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agent Mesh</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+  <link rel="stylesheet" href="/static/app.css" />
+  <header id="top">
+    <span class="brand"
+      ><img src="/logo.svg" alt="" width="44" height="20" /><span
+        >Agent Mesh</span
+      ></span
+    >
+    <label class="repo"
+      ><span class="visually-hidden">Repository</span>
+      <select id="repo">
+        <option value="">All repositories</option>
+      </select>
+      <span id="branch" class="mono muted"></span
+    ></label>
+    <nav aria-label="Views">
+      <button type="button" data-tab="overview" aria-current="page">
+        Overview
+      </button>
+      <button type="button" data-tab="tasks">Tasks</button>
+      <button type="button" data-tab="infrastructure">Infrastructure</button>
+    </nav>
+    <span class="spacer"></span>
+    <button type="button" id="health" class="health">
+      <span class="status muted"><i></i>Connecting…</span>
+    </button>
+    <div class="segmented" role="group" aria-label="Visualization">
+      <button type="button" data-mode="flat">Flat</button>
+      <button type="button" data-mode="3d">3D</button>
+    </div>
+    <button
+      type="button"
+      id="new-task"
+      class="button primary"
+      title="Cmd/Ctrl + K"
+    >
+      ＋ New task
+    </button>
+    <button
+      type="button"
+      id="open-settings"
+      class="button icon-button"
+      aria-label="Settings"
+    >
+      ⚙
+    </button>
+  </header>
+  <p id="banner" role="status" hidden></p>
+  <main id="app">
+    <div id="left">
+      <section id="overview" class="view">
+        <div id="head">
+          <div>
+            <h1>Swarm overview</h1>
+            <p id="subtitle" class="muted"></p>
+          </div>
+          <button
+            type="button"
+            id="attention"
+            class="attention"
+            hidden
+          ></button>
+        </div>
+        <div id="stage">
+          <div id="scene"></div>
+          <div id="flat"></div>
+          <p id="hint" class="muted">
+            Drag to rotate · Shift-drag to pan · Scroll to zoom · Click to
+            inspect
+          </p>
+          <div id="zoom" role="group" aria-label="Camera">
+            <button type="button" data-zoom="out" aria-label="Zoom out">
+              −
+            </button>
+            <output id="level">100%</output>
+            <button type="button" data-zoom="in" aria-label="Zoom in">
+              ＋
+            </button>
+            <button type="button" data-zoom="fit" title="Fit to screen (F)">
+              Fit
+            </button>
+            <button type="button" data-zoom="reset" title="Reset camera (0)">
+              Reset
+            </button>
+          </div>
+        </div>
+      </section>
+      <section id="tasks" class="view scroll" hidden>
+        <h1>Tasks</h1>
+        <div class="filters">
+          <input
+            id="task-search"
+            type="search"
+            placeholder="Search tasks  /"
+            aria-label="Search tasks"
+          />
+          <select id="task-status" aria-label="Status">
+            <option value="">Any status</option>
+            <option value="open">Open</option>
+            <option value="approved">Approved</option>
+            <option value="needs_human">Needs review</option>
+          </select>
+        </div>
+        <div id="task-table"></div>
+      </section>
+      <section id="infrastructure" class="view scroll" hidden>
+        <h1>Infrastructure</h1>
+        <div id="infra"></div>
+      </section>
+      <div
+        id="resize"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize activity panel"
+        tabindex="0"
+      ></div>
+      <section id="panel">
+        <div class="panel-bar">
+          <button type="button" data-panel="events" aria-pressed="true">
+            Activity
+          </button>
+          <button type="button" data-panel="log" aria-pressed="false">
+            Log
+          </button>
+          <span class="spacer"></span>
+          <input
+            id="event-search"
+            type="search"
+            placeholder="Filter activity"
+            aria-label="Filter activity"
+          />
+          <button type="button" id="collapse" aria-expanded="true">Hide</button>
+        </div>
+        <div id="panel-body" class="scroll"></div>
+      </section>
+    </div>
+    <aside id="inspector" class="scroll" aria-label="Inspector">
+      <div id="details"></div>
+      <!-- Apart: it changes every second. -->
+      <div id="system"></div>
+    </aside>
+  </main>
 
-  function make(tag, text, parent) {
-    const element = document.createElement(tag);
-    if (text !== undefined) element.textContent = text;  // textContent: task data is untrusted
-    parent?.append(element);
-    return element;
-  }
-  function person() {
-    const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    icon.setAttribute("viewBox", "0 0 24 24");
-    icon.innerHTML = '<circle cx="12" cy="7" r="4.5"/><path d="M3 22c0-5 4-8.5 9-8.5s9 3.500 9 8.5z"/>';
-    return icon;
-  }
-  function node(key, parent, lines, classes, icon) {
-    let element = nodes.get(key);
-    if (!element) {
-      element = make("div", undefined, parent);
-      if (icon) element.append(person());
-      const body = make("div", undefined, element);
-      lines.forEach((_, i) => make(i ? "small" : "strong", "", body));
-      nodes.set(key, element);
-    }
-    element.className = "node " + classes;
-    const body = element.lastElementChild;
-    lines.forEach((line, i) => body.children[i].textContent = line);
-    return element;
-  }
-  function link(from, to, active) {
-    const key = from + "|" + to;
-    let path = links.get(key);
-    if (!path) {
-      path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-      svg.append(path);
-      links.set(key, path);
-    }
-    const a = nodes.get(from), b = nodes.get(to);
-    const base = svg.getBoundingClientRect(), r = a.getBoundingClientRect(), s = b.getBoundingClientRect();
-    const right = r.left < s.left;
-    const x1 = (right ? r.right : r.left) - base.left, y1 = r.top + r.height / 2 - base.top;
-    const x2 = (right ? s.left : s.right) - base.left, y2 = s.top + s.height / 2 - base.top;
-    const mid = (x1 + x2) / 2;
-    path.setAttribute("d", `M${x1},${y1} C${mid},${y1} ${mid},${y2} ${x2},${y2}`);
-    path.setAttribute("class", "link" + (active ? " active" : ""));
-    return key;
-  }
-  // A dot travelling along one link, for something that just happened.
-  function pulse(from, to, color) {
-    if (still || !nodes.has(from) || !nodes.has(to)) return;
-    const path = links.get(from + "|" + to) ?? links.get(to + "|" + from);
-    if (!path) return;
-    const backwards = !links.has(from + "|" + to);
-    const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-    dot.setAttribute("r", 6); dot.setAttribute("fill", color); svg.append(dot);
-    const start = performance.now();
-    (function step(now) {
-      const t = Math.min(1, Math.max(0, (now - start) / 900));
-      const at = path.getPointAtLength(path.getTotalLength() * (backwards ? 1 - t : t));
-      dot.setAttribute("cx", at.x); dot.setAttribute("cy", at.y);
-      t < 1 ? requestAnimationFrame(step) : dot.remove();
-    })(start);
-  }
-  function table(parent, name, rows) {
-    if (!rows.length) return;
-    make("h3", name, parent);
-    const columns = [...new Set(rows.flatMap(Object.keys))];
-    const element = make("table", undefined, parent);
-    const head = element.insertRow();
-    columns.forEach(c => make("th", c.replaceAll("_", " "), head));
-    rows.forEach(row => { const tr = element.insertRow(); columns.forEach(c => make("td", row[c] || (row[c] === 0 ? "0" : "–"), tr)); });
-  }
-  function sentence(e) {
-    const stage = STAGE_WORD[e.stage];
-    if (e.kind === "claimed") return `${e.name} started ${stage} of ${e.task}`;
-    if (e.kind === "finished") return `${e.name} finished ${stage} of ${e.task}: ${e.status.replaceAll("_", " ")}`;
-    if (e.kind === "rate_limited") return `${e.name} hit a rate limit on ${e.task}`;
-    return `${e.task} was requeued after ${e.name} was stopped`;
-  }
-
-  function draw(state) {
-    const shown = new Set(), drawn = new Set();
-    const show = (key, ...args) => { shown.add(key); node(key, ...args); };
-    const queue = name => state.queues.find(q => q.queue === name) ?? {};
-    const queues = document.getElementById("queues");
-    for (const [name, label] of [["triage", "To triage"], ["develop", "To develop"], ["review", "To review"], ["security", "To audit"]]) {
-      const q = queue(name);
-      show("q:" + name, queues, [label, `${q.waiting ?? 0} waiting · ${q.in_progress ?? 0} in progress`], "");
-    }
-    show("q:other", queues, ["Set aside", `${queue("scheduled").waiting ?? 0} delayed · ${queue("dead").waiting ?? 0} dead`], "");
-
-    const resources = document.getElementById("resources");
-    const alive = state.agents.filter(a => a.status === "alive");
-    const models = [...new Set(alive.filter(a => a.role !== "reviewer").map(a => a.model))];
-    for (const model of models) show("m:" + model, resources, ["Model: " + model, "provider"], "");
-    show("r:git", resources, ["Git repository", "worktrees and commits"], "");
-    show("r:checks", resources, ["Checks", "pytest and ruff"], "");
-
-    const order = { triage: 0, developer: 1, reviewer: 2, security_reviewer: 3 };
-    alive.sort((a, b) => order[a.role] - order[b.role] || a.id.localeCompare(b.id));
-    const box = document.getElementById("agents");
-    for (const a of alive) {
-      const key = "a:" + a.id;
-      show(key, box, [a.name, a.role, a.task ? "working on " + a.task : "idle"],
-           `agent ${a.role}${a.task ? " busy" : ""}`, true);
-    }
-    for (const [key, element] of nodes) if (!shown.has(key)) { element.remove(); nodes.delete(key); }
-
-    for (const a of alive) {
-      const me = "a:" + a.id, busy = Boolean(a.task);
-      drawn.add(link("q:" + STAGE_OF[a.role], me, busy));
-      drawn.add(link(me, "r:git", busy));
-      drawn.add(a.role === "reviewer" ? link(me, "r:checks", busy) : link(me, "m:" + a.model, busy));
-    }
-    for (const [key, path] of links) if (!drawn.has(key)) { path.remove(); links.delete(key); }
-
-    const events = [...state.activity].reverse();
-    const fresh = lastEvent === null ? [] : events.filter(e => newer(e.id, lastEvent));
-    lastEvent = events.at(-1)?.id ?? lastEvent ?? "0-0";
-    for (const e of fresh) {
-      const me = "a:" + e.agent;
-      if (e.kind === "claimed") pulse("q:" + e.stage, me, "#22c55e");
-      else if (e.kind === "finished" && e.to) {
-        // The handoff: agent -> next queue. The next agent's "claimed" completes it.
-        const color = e.to === "develop" ? "#f59e0b" : "#3b82f6";
-        const path = link(me, "q:" + e.to, false);
-        if (path) pulse(me, "q:" + e.to, color);
-        setTimeout(() => { links.get(path)?.remove(); links.delete(path); }, 950);
-      } else if (e.kind === "finished") pulse(me, "r:git", "#22c55e");
-      else pulse(me, "q:" + e.stage, "#f59e0b");
-    }
-
-    const feed = document.getElementById("feed");
-    feed.replaceChildren();
-    state.activity.slice(0, 12).forEach(e => make("li", sentence(e), feed));
-    const summary = document.getElementById("summary");
-    summary.replaceChildren();
-    const limits = state.limits[0], redis = state.redis[0];
-    const done = state.tasks.filter(t => t.status === "approved").length;
-    [`${alive.length} agents`, `${done} approved`, `Redis ${redis.memory}`,
-     ...(limits ? [`Swarm CPU ${limits.cpu.split(" ")[0]}`, `Memory ${limits.memory.split(" ")[0]}`,
-                   `State: ${limits.state}`] : ["No supervisor"])]
-      .forEach(text => { const c = make("span", text, summary); c.className = "chip"; });
-
-    const tables = document.getElementById("tables");
-    tables.replaceChildren();
-    for (const [name, rows] of Object.entries(state)) if (name !== "activity") table(tables, name, rows);
-  }
-  function newer(a, b) {
-    const [am, as] = a.split("-").map(Number), [bm, bs] = b.split("-").map(Number);
-    return am > bm || (am === bm && as > bs);
-  }
-  const field = id => document.getElementById(id);
-  async function send(checkOnly) {
-    const buttons = [field("create"), field("test")];
-    buttons.forEach(b => b.disabled = true);
-    field("outcome").textContent = "Checking connections…";
-    field("checks").replaceChildren();
-    try {
-      const response = await fetch("/api/tasks", {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-swarm": "1" },
-        body: JSON.stringify({ description: field("description").value,
-                               repository: field("repository").value, check_only: checkOnly }),
-      });
-      const data = await response.json();
-      for (const c of data.checks ?? []) make("li", `${c.service}: ${c.detail}`, field("checks")).className = c.status;
-      const failed = (data.checks ?? []).some(c => c.status === "fail");
-      if (data.task_id) {
-        field("outcome").textContent = `Created ${data.task_id}`;
-        field("description").value = "";
-      } else if (data.checks) {
-        field("outcome").textContent = failed ? (checkOnly ? "Some checks failed" : "Not created: fix the failures below") : "All required checks passed";
-      } else {
-        field("outcome").textContent = typeof data.detail === "string" ? data.detail : "Not created";
-      }
-    } catch (error) {
-      field("outcome").textContent = "Request failed: " + error.message;
-    }
-    buttons.forEach(b => b.disabled = false);
-  }
-  field("new").addEventListener("submit", e => { e.preventDefault(); send(false); });
-  field("test").addEventListener("click", () => send(true));
-  fetch("/api/repositories").then(r => r.json()).then(names =>
-    names.forEach(name => make("option", name, field("repository"))));
-
-  async function refresh() {
-    try {
-      const response = await fetch("/api/state");
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      draw(await response.json());
-      document.getElementById("error").textContent = "";
-    } catch (error) {
-      document.getElementById("error").textContent = "Cannot read state: " + error.message;
-    }
-    setTimeout(refresh, 1000);
-  }
-  refresh();
-</script>
+  <dialog id="create" aria-labelledby="create-title">
+    <form id="create-form">
+      <h2 id="create-title">New task</h2>
+      <textarea
+        id="description"
+        rows="5"
+        maxlength="8000"
+        aria-label="Task description"
+        placeholder="Describe the change you want"
+      ></textarea>
+      <label
+        >Repository
+        <select id="create-repo"></select
+      ></label>
+      <label
+        >Start with
+        <select id="create-role"></select
+      ></label>
+      <p id="outcome" role="status"></p>
+      <ul id="checks"></ul>
+      <div class="actions">
+        <button type="button" class="button" id="test">
+          Check connections
+        </button>
+        <span class="spacer"></span>
+        <button type="button" class="button" data-close>Cancel</button>
+        <button class="button primary" id="submit">Create task</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <h2 id="settings-title">Settings</h2>
+    <div class="pages" role="group" aria-label="Settings pages">
+      <button type="button" data-page="agents">Agents</button>
+      <button type="button" data-page="limits">Budget &amp; limits</button>
+      <button type="button" data-page="repositories">Repositories</button>
+      <button type="button" data-page="credentials">Credentials</button>
+      <button type="button" data-page="appearance">Appearance</button>
+    </div>
+    <div id="page"></div>
+    <div id="appearance" hidden>
+      <label
+        >Floor colour
+        <select id="floor">
+          <option value="blue">Blue</option>
+          <option value="violet">Violet</option>
+          <option value="ruby">Ruby</option>
+        </select></label
+      >
+      <label
+        >Motion
+        <select id="motion">
+          <option value="auto">Follow system</option>
+          <option value="reduced">Reduced</option>
+        </select></label
+      >
+    </div>
+    <div class="actions">
+      <span class="spacer"></span
+      ><button type="button" class="button" data-close>Done</button>
+    </div>
+  </dialog>
+  <script type="module" src="/static/js/main.js"></script>
 </html>

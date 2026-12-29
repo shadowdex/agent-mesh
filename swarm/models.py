@@ -1,8 +1,12 @@
-from typing import Literal
+"""What travels between agents: jobs, results and where a task goes next."""
+
+from dataclasses import dataclass, field
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
-Stage = Literal["triage", "develop", "review", "security"]
+# A built-in queue or the name of a role you defined.
+Stage = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{1,30}$")]
 
 
 class Job(BaseModel):
@@ -19,3 +23,13 @@ class Result(BaseModel):
     detail: str = ""
     tokens: int = 0
     cost_usd: float | None = None  # None means unknown, not free
+
+
+@dataclass
+class Outcome:
+    """How a step ended. All of it is saved at once, or not at all."""
+
+    result: Result
+    status: str
+    follow_up: Job | None = None
+    fields: dict[str, str] = field(default_factory=dict)

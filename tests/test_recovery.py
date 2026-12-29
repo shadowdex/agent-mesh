@@ -2,67 +2,36 @@
 
 import asyncio
 import json
-import os
-import subprocess
-import sys
-import uuid
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from swarm import repo
 from swarm.cli import submit
-from swarm.config import ROOT, Settings
-from swarm.models import Job, Result
+from swarm.config import Settings
+from swarm.models import Job, Outcome, Result
 from swarm.store import Store
+from swarm.worker import Worker
+from tests.helpers import wait_for
 
 
-@pytest.fixture
-def env(tmp_path, monkeypatch):
-    prefix = f"test-{uuid.uuid4().hex[:8]}"
-    values = {"SWARM_PREFIX": prefix, "SWARM_HOME": str(tmp_path), "SWARM_IDLE_MS": "1500"}
-    for name, value in values.items():
-        monkeypatch.setenv(name, value)
-    started: list[subprocess.Popen] = []
-
-    def start(role, **extra):
-        process = subprocess.Popen(
-            [sys.executable, "-m", "swarm", "worker", role], cwd=ROOT, env={**os.environ, **extra}
-        )
-        started.append(process)
-        return process
-
-    yield start
-    for process in started:
-        process.kill()
-        process.wait()
-
-    async def cleanup():
-        store = Store(Settings())
-        async for key in store.redis.scan_iter(f"{prefix}:*"):
-            await store.redis.delete(key)
-
-    asyncio.run(cleanup())
-
-
-async def wait_for(task_id, status, timeout=30):
+async def pending(stage, group):
     store = Store(Settings())
-    async with asyncio.timeout(timeout):
-        while (await store.task(task_id)).get("status") != status:
-            await asyncio.sleep(0.1)
-    return await store.task(task_id)
+    return (await store.redis.xpending(store.stream(stage), group))["pending"]
 
 
 async def assert_no_duplicates(reviews=1):
     store = Store(Settings())
     assert await store.redis.xlen(store.stream("review")) == reviews
-    for stage, group in (("develop", "developers"), ("review", "reviewers")):
-        assert (await store.redis.xpending(store.stream(stage), group))["pending"] == 0
+    async with asyncio.timeout(10):  # acknowledged just after the save
+        while await pending("review", "reviewers"):
+            await asyncio.sleep(0.05)
+    assert await pending("develop", "developers") == 0
 
 
 async def wait_no_pending(timeout=30):
-    store = Store(Settings())
     async with asyncio.timeout(timeout):
-        while (await store.redis.xpending(store.stream("develop"), "developers"))["pending"]:
+        while await pending("develop", "developers"):
             await asyncio.sleep(0.1)
 
 
@@ -89,8 +58,8 @@ def test_rate_limit_requeues_without_using_an_attempt(env):
         task_id = await submit(Settings(), "fix rounding")
         env("developer", SWARM_MOCK_RATE_LIMIT="1", SWARM_MOCK_RETRY_AFTER="2")
         env("reviewer")
-        await wait_for(task_id, "rate_limited")
-        assert (await Store(Settings()).task(task_id))["attempts"] == "0"
+        task = await wait_for(task_id, "rate_limited")
+        assert (task["attempts"], task["stage"]) == ("0", "develop")
         await wait_for(task_id, "approved")
         await assert_no_duplicates()
 
@@ -125,16 +94,116 @@ def test_long_job_is_not_taken_over(env):
     asyncio.run(scenario())
 
 
-def test_stale_owner_cannot_save(env):
+def test_stale_owner_cannot_save_anything(env):
     async def scenario():
         settings = Settings()
         store = Store(settings)
-        await store.submit("task-stale", "fix", repo.ensure_sample_repo(settings), "develop")
+        base = repo.ensure_sample_repo(settings)
+        await store.submit("task-stale", "fix", base, "develop")
         job = Job(task_id="task-stale", stage="develop", revision=0)
         await store.begin(job, "slow")
         await store.begin(job, "fast")
-        assert not await store.finish(job, "slow", Result(commit="a"), "approved", None)
-        assert await store.finish(job, "fast", Result(commit="b"), "approved", None)
+        slow = Outcome(Result(), "approved", fields={"commit": "a"})
+        assert not await store.finish(job, "slow", slow)
+        assert "commit" not in await store.task("task-stale")
+        fast = Outcome(Result(), "approved", fields={"commit": "b"})
+        assert await store.finish(job, "fast", fast)
+        assert (await store.task("task-stale"))["commit"] == "b"
         assert await store.begin(job, "late") == 0
+
+    asyncio.run(scenario())
+
+
+def test_giving_up_says_what_went_wrong(env):
+    async def scenario():
+        store = Store(Settings())
+        repo.ensure_sample_repo(Settings())
+        # Git cannot check out this commit, so every attempt fails.
+        await store.submit("task-broken", "fix", "0" * 40, "develop")
+        env("developer")
+        task = await wait_for("task-broken", "needs_human")
+        assert "git" in json.loads(task["result"])["detail"]
+        kinds = [e["kind"] for e in await store.history("task-broken")]
+        assert kinds.count("failed") == 3
+
+    asyncio.run(scenario())
+
+
+def test_a_worker_that_lost_its_job_stops_working_on_it(env, monkeypatch):
+    monkeypatch.setenv("SWARM_MOCK_DELAY", "20")
+
+    async def scenario():
+        settings = Settings()
+        worker = Worker("developer", settings)
+        store, base = worker.store, repo.ensure_sample_repo(settings)
+        await store.submit("task-lost", "fix", base, "develop")
+        entry = await store.claim("develop", worker.id)
+        working = asyncio.create_task(worker.handle(*entry))
+        await wait_for("task-lost", "developing")
+        key = store.task_key("task-lost")
+        await store.redis.hset(key, "owner", "someone:else")
+        async with asyncio.timeout(5):
+            await working
+        assert "commit" not in await store.task("task-lost")
+
+    asyncio.run(scenario())
+
+
+def test_a_claim_outlives_a_short_redis_failure(env):
+    async def scenario():
+        worker = Worker("developer", Settings())
+        job = Job(task_id="task-x", stage="develop", revision=0)
+        answers = [RedisConnectionError("cut"), True, False]
+
+        async def touch(*_args):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        worker.store.touch = touch
+        work = asyncio.create_task(asyncio.sleep(60))
+        await worker.keep_claim(job, "me", "1-0", work)
+        await asyncio.gather(work, return_exceptions=True)
+        assert work.cancelled() and not answers
+
+    asyncio.run(scenario())
+
+
+def test_the_heartbeat_outlives_a_short_redis_failure(env, monkeypatch):
+    async def scenario():
+        worker = Worker("developer", Settings())
+        beats = []
+
+        async def beat():
+            beats.append(1)
+            if len(beats) == 1:
+                raise RedisConnectionError("cut")
+
+        monkeypatch.setattr(worker, "beat", beat)
+        task = asyncio.create_task(worker.heartbeat())
+        await asyncio.sleep(1.3)
+        assert len(beats) == 2 and not task.done()
+        task.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_stopping_the_worker_is_not_mistaken_for_a_lost_job(env, monkeypatch):
+    async def scenario():
+        worker = Worker("developer", Settings())
+        job = Job(task_id="task-x", stage="develop", revision=0)
+        started = asyncio.Event()
+
+        async def work(*_args):
+            started.set()
+            await asyncio.sleep(60)
+
+        monkeypatch.setattr(worker, "work", work)
+        attempt = asyncio.create_task(worker.attempt(job, "me", "1-0"))
+        await started.wait()
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await attempt
 
     asyncio.run(scenario())

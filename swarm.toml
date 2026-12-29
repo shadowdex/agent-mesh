@@ -1,4 +1,5 @@
-# Committed settings. Secrets belong in .env (see .env.example, or run `swarm init`).
+# Committed settings. Secrets belong in .env (see .env.example, or run
+# `swarm init`).
 
 [redis]
 url = "redis://127.0.0.1:6411/0"   # REDIS_PASSWORD from .env is added to this
@@ -8,6 +9,8 @@ port = 8799
 
 # auth: "subscription" (your own CLI login) or "api_key".
 # provider: mock | claude | codex | gemini | grok
+# model: optional model name passed to that CLI, e.g. "sonnet"; without it, its
+# default.
 # next: the only roles this one may hand work to. grants: see [grants.*].
 [workers.triage]
 provider = "mock"
@@ -24,7 +27,7 @@ min = 1
 max = 3
 next = ["reviewer"]
 grants = []
-fallback_to_api_key = false   # opt in: after a rate limit, bill the API key instead
+fallback_to_api_key = false   # opt in: bill the API key after a rate limit
 
 [workers.reviewer]
 provider = "mock"             # reviews are pytest/ruff; no model is called
@@ -43,15 +46,30 @@ next = ["developer"]
 grants = []
 
 # Repositories you can pick for a task, besides the built-in "sample".
-# Tasks work on a copy under .swarm/, never in your folder. Only committed code is copied.
-# Checks install the project's dependencies and run its tests, so add only code you trust.
+# Tasks work on a copy under .swarm/, never in your folder. Only committed code
+# is copied. Checks install the project's dependencies and run its tests, so add
+# only code you trust.
 # [repositories.my-app]
 # path = "~/code/my-app"
 # [repositories.api]
 # forge = "github"           # or "gitlab"
 # project = "owner/api"
 
-# A grant names environment variables a role's agent may see. Values live in .env.
+# Your own roles (the dashboard creates them for you). kind: "edit" changes
+# files, "verdict" approves or rejects. `next` is who gets the work after
+# success.
+# [workers.docs]
+# kind = "edit"
+# instructions = "Update the README to match the change."
+# provider = "mock"
+# auth = "subscription"
+# min = 0
+# max = 1
+# next = ["reviewer"]
+# grants = []
+
+# A grant names environment variables a role's agent may see. Values live in
+# .env.
 [grants.github-read]
 env = ["GH_TOKEN"]
 [grants.gitlab-read]
@@ -60,12 +78,15 @@ env = ["GITLAB_TOKEN"]
 env = ["MYSQL_READONLY_URL"]
 
 [checks]
-commands = [["pytest", "-q", "-p", "no:cacheprovider"], ["ruff", "check", "--no-cache", "."]]
+commands = [
+    ["pytest", "-q", "-p", "no:cacheprovider"],
+    ["ruff", "check", "--no-cache", "."],
+]
 
 [budget]
 job_timeout_seconds = 900
 max_task_cost_usd = 2.0
-max_daily_cost_usd = 20.0     # only providers that report cost count towards this
+max_daily_cost_usd = 20.0     # counts only providers that report cost
 max_daily_model_calls = 200
 
 # Enforced by `swarm up` only. Percentages are of the whole machine.

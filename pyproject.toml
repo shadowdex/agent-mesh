@@ -2,7 +2,17 @@
 name = "agents-mesh"
 version = "0.1.0"
 requires-python = ">=3.13"
-dependencies = ["redis>=5", "pydantic>=2", "fastapi", "uvicorn", "psutil", "pytest", "ruff"]
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "redis>=5",
+    "pydantic>=2",
+    "fastapi",
+    "uvicorn",
+    "psutil",
+    "pytest",
+    "ruff",
+]
 
 [project.scripts]
 swarm = "swarm.cli:main"
@@ -16,6 +26,15 @@ packages = ["swarm"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 80
+
+[tool.ruff.lint]
+extend-select = ["E501", "I", "C901", "PLR0915"]
+
+[tool.ruff.lint.pylint]
+max-statements = 40
 
 [dependency-groups]
 dev = ["httpx"]
