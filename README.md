@@ -37,6 +37,28 @@ Containers use API keys (or `CLAUDE_CODE_OAUTH_TOKEN`). Their number is fixed
 (`--scale developer=2`): `swarm up` manages host processes only. To give a
 container a grant, also add the variable to its service in `compose.yaml`.
 
+## Creating tasks
+
+Use the **New task** form on the dashboard, or the command line:
+
+    uv run swarm submit "Add a --dry-run flag"                 # on the sample project
+    uv run swarm submit "Add a --dry-run flag" --repo my-app   # on your repository
+
+Add your repositories to `swarm.toml` as `[repositories.<name>]` with either
+`path = "..."` (a local git repository; only committed code is copied) or
+`forge` and `project`. Each gets its own copy under `.swarm/projects/`.
+Checks install the project's dependencies and run its tests on your machine,
+so add only code you trust.
+
+Before a task is queued, the swarm checks Redis, the repository, each model
+login or API key, and each granted token or database address. A failure queues
+nothing; `--skip-checks` overrides it on the command line. No model is called.
+`swarm doctor` shows the same model and grant checks.
+
+Limits of these checks: they run on the host, not inside worker containers; a
+Gemini subscription login cannot be verified; database logins are not tried,
+only whether the server answers; and a credential can still expire later.
+
 ## Issues and pull requests
 
     uv run swarm import owner/repo --label swarm     # uses your gh login

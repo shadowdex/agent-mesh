@@ -42,6 +42,15 @@ max = 1
 next = ["developer"]
 grants = []
 
+# Repositories you can pick for a task, besides the built-in "sample".
+# Tasks work on a copy under .swarm/, never in your folder. Only committed code is copied.
+# Checks install the project's dependencies and run its tests, so add only code you trust.
+# [repositories.my-app]
+# path = "~/code/my-app"
+# [repositories.api]
+# forge = "github"           # or "gitlab"
+# project = "owner/api"
+
 # A grant names environment variables a role's agent may see. Values live in .env.
 [grants.github-read]
 env = ["GH_TOKEN"]

@@ -111,13 +111,16 @@ class Store:
                 if "BUSYGROUP" not in str(error):
                     raise
 
-    async def submit(self, task_id: str, description: str, base: str, stage: str) -> None:
+    async def submit(
+        self, task_id: str, description: str, base: str, stage: str, **extra: str
+    ) -> None:
         job = Job(task_id=task_id, stage=stage, revision=0)
         await self.ensure_groups()
         async with self.redis.pipeline(transaction=True) as pipe:
             pipe.hset(
                 self.task_key(task_id),
-                mapping={"description": description, "base": base, "status": "queued", "attempts": 0},
+                mapping={"description": description, "base": base, "status": "queued", "attempts": 0}
+                | extra,
             )
             pipe.sadd(self.key("tasks"), task_id)
             pipe.xadd(self.stream(stage), {"job": job.model_dump_json()})

@@ -3,19 +3,29 @@ import asyncio
 import json
 import logging
 import os
-import uuid
+import sys
 
-from . import doctor, evaluate, forge, repo, supervisor
+from . import doctor, evaluate, forge, preflight, supervisor, tasks
 from .config import Settings, init_env, load_config, worker_env
 from .roles import STAGES
 from .store import Store
 from .worker import Worker
 
 
-async def submit(settings: Settings, description: str) -> str:
-    base = repo.ensure_sample_repo(settings)
-    task_id = f"task-{uuid.uuid4().hex[:8]}"
-    await Store(settings).submit(task_id, description, base, forge.first_stage())
+def show_checks(results: list[dict], out=sys.stderr) -> None:
+    for r in results:
+        print(f"{r['status']:<4}  {r['service']}: {r['detail']}", file=out)
+
+
+async def submit(
+    settings: Settings, description: str, repository: str = tasks.SAMPLE, checks: bool = True
+) -> str:
+    try:
+        task_id, results = await tasks.create(settings, description, repository, checks)
+    except tasks.ChecksFailed as failed:
+        show_checks(failed.checks)
+        raise SystemExit("task not queued; fix the failures above (or use --skip-checks)") from None
+    show_checks([r for r in results if r["status"] != "ok"])
     return task_id
 
 
@@ -42,6 +52,8 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("worker").add_argument("role", choices=STAGES)
     add = commands.add_parser("submit")
     add.add_argument("description", nargs="?", default="Fix half-cent rounding in line_total")
+    add.add_argument("--repo", default=tasks.SAMPLE, help="a [repositories.*] name from swarm.toml")
+    add.add_argument("--skip-checks", action="store_true", help="queue even if a connection fails")
     commands.add_parser("dashboard").add_argument("--port", type=int)
 
     mem = commands.add_parser("memory").add_subparsers(dest="action", required=True)
@@ -82,7 +94,8 @@ def main() -> None:
         elif args.command == "up":
             asyncio.run(supervisor.run(settings))
         elif args.command == "submit":
-            print(asyncio.run(submit(settings, args.description)))
+            work = submit(settings, args.description, args.repo, not args.skip_checks)
+            print(asyncio.run(work))
         elif args.command == "dashboard":
             import uvicorn
 
@@ -93,6 +106,11 @@ def main() -> None:
         elif args.command == "memory":
             asyncio.run(memory(settings, args))
         elif args.command == "import":
+            target = {"forge": args.forge, "project": args.project}
+            results = preflight.run(settings, target)
+            if any(r["status"] == "fail" for r in results):
+                show_checks(results)
+                raise SystemExit("nothing imported; fix the failures above")
             work = forge.import_issues(settings, forge.FORGES[args.forge](), args.project, args.label)
             print(*(asyncio.run(work) or ["no new issues"]), sep="\n")
         elif args.command == "publish":
@@ -102,5 +120,7 @@ def main() -> None:
             print(json.dumps(asyncio.run(evaluate.run(settings, args.mode)), indent=2))
         else:
             raise SystemExit(doctor.run(settings, load_config()["workers"]))
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     except KeyboardInterrupt:
         pass

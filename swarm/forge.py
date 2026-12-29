@@ -17,6 +17,8 @@ def run(command: list[str], cwd=None, stdin: str | None = None) -> str:
 
 
 class GitHub:
+    name = "github"
+
     def issues(self, project: str, label: str) -> list[dict]:
         out = run(["gh", "issue", "list", "--repo", project, "--label", label,
                    "--state", "open", "--limit", "50", "--json", "number,title,body"])  # fmt: skip
@@ -37,6 +39,8 @@ class GitHub:
 
 
 class GitLab:
+    name = "gitlab"
+
     def issues(self, project: str, label: str) -> list[dict]:
         out = run(["glab", "issue", "list", "--repo", project, "--label", label, "--output", "json"])
         return [
@@ -61,25 +65,35 @@ class GitLab:
 FORGES = {"github": GitHub, "gitlab": GitLab}
 
 
+def prepare(settings: Settings, directory: str, clone) -> str:
+    """Clone on first use, fetch afterwards. Returns the commit tasks start from."""
+    path = repo.repo_path(settings, directory)
+    if not (path / ".git").exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        clone(path)
+    else:
+        repo.git(path, "fetch", "-q", "origin")
+    return repo.git(path, "rev-parse", "origin/HEAD")
+
+
 def first_stage() -> str:
     return "triage" if "triage" in load_config()["workers"] else "develop"
 
 
 async def import_issues(settings: Settings, forge, project: str, label: str) -> list[str]:
     """Queue each open labelled issue once. Clones the project on first use."""
-    path = repo.repo_path(settings)
-    if not (path / ".git").exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        forge.clone(project, path)
-    base = repo.git(path, "rev-parse", "HEAD")
+    directory = repo.slug(forge.name, project)
+    base = prepare(settings, directory, lambda path: forge.clone(project, path))
     store, created = Store(settings), []
     for issue in forge.issues(project, label):
         task_id = f"task-{uuid.uuid4().hex[:8]}"
         if not await store.redis.hsetnx(store.key("issues"), f"{project}#{issue['number']}", task_id):
             continue
         description = f"{issue['title']}\n\n{issue.get('body') or ''}"[:8000]
-        await store.submit(task_id, description, base, first_stage())
-        await store.redis.hset(store.task_key(task_id), "issue", str(issue["number"]))
+        await store.submit(
+            task_id, description, base, first_stage(),
+            project=directory, source=project, issue=str(issue["number"]),
+        )  # fmt: skip
         created.append(task_id)
     return created
 
@@ -89,10 +103,13 @@ async def publish(settings: Settings, forge, project: str, task_id: str) -> str:
     task = await Store(settings).task(task_id)
     if task.get("status") != "approved":
         raise RuntimeError(f"{task_id} is not approved")
+    if task.get("source") != project:
+        # Never push one project's code, or the sample, to another repository.
+        raise RuntimeError(f"{task_id} was not created from {project}")
     branch = f"swarm/{task_id}"
     if url := forge.find_request(project, branch):
         return url
-    repo.git(repo.repo_path(settings), "push", "origin", f"{task['commit']}:refs/heads/{branch}")
+    repo.git(repo.repo_path(settings, task["project"]), "push", "origin", f"{task['commit']}:refs/heads/{branch}")
     title = task["description"].splitlines()[0][:100]
     body = f"Prepared by the agent swarm ({task_id}). Review before merging."
     if issue := task.get("issue"):

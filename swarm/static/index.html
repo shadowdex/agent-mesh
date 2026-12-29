@@ -33,11 +33,31 @@
   @keyframes flow { to { stroke-dashoffset: -26; } }
   @media (prefers-reduced-motion: reduce) { path.active { animation: none; } }
   #feed { list-style: none; padding: 0; max-height: 11rem; overflow: auto; }
+  #new h3 { margin: 0 0 .4rem; }
+  #new { margin-bottom: 1.5rem; }
+  #description { box-sizing: border-box; width: 100%; font: inherit; padding: .5rem; }
+  .row { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; margin-top: .4rem; }
+  #checks { list-style: none; padding: 0; margin: .5rem 0 0; }
+  #checks .ok::before { content: "✓ "; color: var(--live); }
+  #checks .warn::before { content: "! "; color: var(--warn); }
+  #checks .fail::before { content: "✗ "; color: var(--security); }
   table { border-collapse: collapse; width: 100%; margin-bottom: 1rem; }
   th, td { text-align: left; padding: .25rem .5rem; border-bottom: 1px solid #8884; }
 </style>
 <h1>Agent swarm</h1>
 <p id="error"></p>
+<form id="new">
+  <h3>New task</h3>
+  <textarea id="description" rows="3" maxlength="8000" aria-label="Task description"
+            placeholder="Describe the change you want"></textarea>
+  <div class="row">
+    <label>Repository <select id="repository"></select></label>
+    <button id="create">Create task</button>
+    <button type="button" id="test">Check connections</button>
+    <span id="outcome" role="status"></span>
+  </div>
+  <ul id="checks"></ul>
+</form>
 <div id="summary"></div>
 <div id="map">
   <svg id="links" aria-hidden="true"></svg>
@@ -206,6 +226,40 @@
     const [am, as] = a.split("-").map(Number), [bm, bs] = b.split("-").map(Number);
     return am > bm || (am === bm && as > bs);
   }
+  const field = id => document.getElementById(id);
+  async function send(checkOnly) {
+    const buttons = [field("create"), field("test")];
+    buttons.forEach(b => b.disabled = true);
+    field("outcome").textContent = "Checking connections…";
+    field("checks").replaceChildren();
+    try {
+      const response = await fetch("/api/tasks", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-swarm": "1" },
+        body: JSON.stringify({ description: field("description").value,
+                               repository: field("repository").value, check_only: checkOnly }),
+      });
+      const data = await response.json();
+      for (const c of data.checks ?? []) make("li", `${c.service}: ${c.detail}`, field("checks")).className = c.status;
+      const failed = (data.checks ?? []).some(c => c.status === "fail");
+      if (data.task_id) {
+        field("outcome").textContent = `Created ${data.task_id}`;
+        field("description").value = "";
+      } else if (data.checks) {
+        field("outcome").textContent = failed ? (checkOnly ? "Some checks failed" : "Not created: fix the failures below") : "All required checks passed";
+      } else {
+        field("outcome").textContent = typeof data.detail === "string" ? data.detail : "Not created";
+      }
+    } catch (error) {
+      field("outcome").textContent = "Request failed: " + error.message;
+    }
+    buttons.forEach(b => b.disabled = false);
+  }
+  field("new").addEventListener("submit", e => { e.preventDefault(); send(false); });
+  field("test").addEventListener("click", () => send(true));
+  fetch("/api/repositories").then(r => r.json()).then(names =>
+    names.forEach(name => make("option", name, field("repository"))));
+
   async function refresh() {
     try {
       const response = await fetch("/api/state");

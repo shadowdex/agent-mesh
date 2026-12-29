@@ -234,9 +234,10 @@ class Worker:
     def allowed(self, role: str) -> bool:
         return role in self.config.get("next", []) and role in load_config()["workers"]
 
-    async def worktree(self, job: Job, commit: str):
+    async def worktree(self, job: Job, task: dict, commit: str):
         name = f"{job.task_id}-{job.stage}-{job.revision}"
-        return await asyncio.to_thread(repo.add_worktree, self.settings, name, commit)
+        project = task.get("project", "")
+        return await asyncio.to_thread(repo.add_worktree, self.settings, name, commit, project)
 
     async def keep_facts(self, job: Job, answer: dict) -> None:
         for fact in (answer.get("facts") or [])[:5]:
@@ -244,7 +245,7 @@ class Worker:
                 await self.store.remember(str(fact["name"]), str(fact["value"]), job.task_id)
 
     async def triage(self, job: Job, task: dict):
-        tree = await self.worktree(job, task["base"])
+        tree = await self.worktree(job, task, task["base"])
         prompt = triage_prompt(task["description"], await self.store.memory_context())
         usage = await self.ask(job, task, tree, prompt, readonly=True)
         answer = parse_json(usage.text)
@@ -262,7 +263,7 @@ class Worker:
         return result, "queued", Job(task_id=job.task_id, stage="develop", revision=0)
 
     async def develop(self, job: Job, task: dict):
-        tree = await self.worktree(job, task.get("commit") or task["base"])
+        tree = await self.worktree(job, task, task.get("commit") or task["base"])
         prompt = develop_prompt(
             task["description"],
             task.get("acceptance", ""),
@@ -291,7 +292,7 @@ class Worker:
         return result, "revision_requested", retry
 
     async def review(self, job: Job, task: dict):
-        tree = await self.worktree(job, task["commit"])
+        tree = await self.worktree(job, task, task["commit"])
         passed, detail = await asyncio.to_thread(repo.run_checks, tree, self.checks)
         result = Result(commit=task["commit"], passed=passed, detail=detail)
         path = repo.save_artifact(self.settings, job.task_id, f"checks-r{job.revision}.txt", detail)
@@ -306,7 +307,7 @@ class Worker:
         return result, "awaiting_security", follow_up
 
     async def security(self, job: Job, task: dict):
-        tree = await self.worktree(job, task["commit"])
+        tree = await self.worktree(job, task, task["commit"])
         diff = repo.git(tree, "diff", task["base"], task["commit"])
         usage = await self.ask(job, task, tree, security_prompt(task["description"], diff), True)
         answer = parse_json(usage.text)

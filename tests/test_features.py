@@ -134,6 +134,8 @@ def test_memory_keeps_versions(env):  # noqa: F811
 
 
 class FakeForge:
+    name = "github"
+
     def __init__(self, source):
         self.source, self.opened = source, []
 

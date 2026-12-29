@@ -38,4 +38,12 @@ def run(settings: Settings, roles) -> int:
         problem = check_provider(config["provider"], config["auth"])
         failed |= problem is not None
         print(f"{'FAIL' if problem else 'ok  '}  {role}: {config['provider']} ({config['auth']}) {problem or ''}".rstrip())
+
+    from . import preflight  # preflight imports this module
+
+    print("\nconnections")
+    for row in preflight.role_checks():
+        service, status, detail = row
+        failed |= status == "fail"
+        print(f"{status.upper() if status == 'fail' else status:<4}  {service}: {detail}")
     return int(failed)

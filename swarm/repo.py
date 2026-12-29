@@ -1,6 +1,8 @@
 """Git worktrees (one per task, stage and revision), checks and artifacts."""
 
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,8 +34,20 @@ def git(cwd: Path, *args: str) -> str:
     return done.stdout.strip()
 
 
-def repo_path(settings: Settings) -> Path:
-    return settings.home / "repos" / settings.prefix
+def repo_path(settings: Settings, project: str = "") -> Path:
+    """The working clone for a project; without one, the sample project."""
+    if not project:
+        return settings.home / "repos" / settings.prefix
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", project):
+        raise ValueError(f"bad project name {project!r}")
+    return settings.home / "projects" / settings.prefix / project
+
+
+def slug(kind: str, source: str) -> str:
+    """A directory name for a project, unique per source."""
+    digest = hashlib.sha256(f"{kind}:{source}".encode()).hexdigest()[:8]
+    name = re.sub(r"[^A-Za-z0-9_-]+", "-", source.rstrip("/").split("/")[-1]) or "project"
+    return f"{kind}-{name}-{digest}"
 
 
 def ensure_sample_repo(settings: Settings) -> str:
@@ -52,8 +66,8 @@ def ensure_sample_repo(settings: Settings) -> str:
     return git(path, "rev-parse", "HEAD")
 
 
-def add_worktree(settings: Settings, name: str, commit: str) -> Path:
-    repo = repo_path(settings)
+def add_worktree(settings: Settings, name: str, commit: str, project: str = "") -> Path:
+    repo = repo_path(settings, project)
     path = settings.home / "worktrees" / settings.prefix / name
     # A worker stopped mid-job can leave a locked or half-created worktree.
     if path.exists():

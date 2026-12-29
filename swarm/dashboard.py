@@ -1,4 +1,4 @@
-"""Monitoring page; it only writes agent nicknames. Bind to localhost: task data can contain code."""
+"""Monitoring page and new-task form. Bind to localhost: task data can contain code."""
 
 import base64
 import json
@@ -7,10 +7,12 @@ import secrets
 import time
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from . import tasks as task_factory
 from .config import Settings
 from .roles import ACTIVE, ROLE_OF
 from .store import GROUPS, Store
@@ -19,8 +21,15 @@ STATIC = Path(__file__).parent / "static"
 NAMES = ["Ada", "Bix", "Cleo", "Dot", "Echo", "Fern", "Gus", "Hopper", "Iris", "Juno", "Kit", "Lumo", "Mika", "Nova", "Otto", "Pip", "Quill", "Remy", "Sol", "Tess", "Umi", "Vega", "Wren", "Zed"]
 
 
+class NewTask(BaseModel):
+    description: str = Field("", max_length=8000)
+    repository: str = Field(task_factory.SAMPLE, max_length=100)
+    check_only: bool = False
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
-    store = Store(settings or Settings())
+    settings = settings or Settings()
+    store = Store(settings)
     redis = store.redis
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
@@ -114,6 +123,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {
                     "id": task_id,
                     "status": data.get("status"),
+                    "repository": data.get("repository") or data.get("source") or "sample",
                     "attempts": data.get("attempts"),
                     "developer": await person(who["developer"]),
                     "reviewer": await person(who["reviewer"]),
@@ -141,6 +151,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/")
     async def index():
         return FileResponse(STATIC / "index.html")
+
+    @app.get("/api/repositories")
+    async def repository_names():
+        return list(task_factory.repositories())
+
+    @app.post("/api/tasks")
+    async def new_task(body: NewTask, x_swarm: str = Header("")):
+        # Another web page cannot set this header without a CORS permission we never give,
+        # so it cannot create tasks with the browser's saved login.
+        if x_swarm != "1":
+            raise HTTPException(403, "missing X-Swarm header")
+        try:
+            if body.check_only:
+                return {"checks": await task_factory.check(settings, body.repository)}
+            if not body.description.strip():
+                raise HTTPException(422, "describe the task")
+            task_id, checks = await task_factory.create(
+                settings, body.description.strip(), body.repository
+            )
+        except task_factory.ChecksFailed as failed:
+            return JSONResponse({"checks": failed.checks}, status_code=409)
+        except (ValueError, RuntimeError) as error:
+            raise HTTPException(400, str(error)) from None
+        return {"task_id": task_id, "checks": checks}
 
     @app.get("/api/state")
     async def state():
