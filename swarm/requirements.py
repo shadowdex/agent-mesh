@@ -1,0 +1,63 @@
+"""Required commands and minimum versions, and how to check them."""
+
+import re
+import shutil
+import subprocess
+import sys
+
+# Set from features the code uses (git worktree remove, compose up --wait, XINFO lag)
+# or, for the rest, a recent baseline.
+TOOLS = {
+    "git": ((2, 17, 0), ["git", "--version"]),
+    "docker": ((20, 10, 0), ["docker", "--version"]),
+    "docker compose": ((2, 1, 1), ["docker", "compose", "version"]),
+    "uv": ((0, 5, 0), ["uv", "--version"]),
+}
+PYTHON_MIN = (3, 13, 0)
+REDIS_MIN = (7, 0, 0)
+
+# Baselines, not proven minimums: there are no adapters yet to test them against.
+CLIS = {
+    "claude": (2, 1, 358),
+    "codex": (0, 160, 0),
+    "gemini": (0, 74, 1),
+    "grok": (1, 0, 25),
+}
+
+
+def parse_version(text: str) -> tuple[int, int, int] | None:
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    return tuple(map(int, match.groups())) if match else None
+
+
+def show(version: tuple[int, ...]) -> str:
+    return ".".join(map(str, version))
+
+
+def compare(found: tuple[int, int, int] | None, minimum: tuple[int, int, int]) -> str | None:
+    if found is None:
+        return "version could not be read"
+    if found < minimum:
+        return f"{show(found)} is older than {show(minimum)}"
+    return None
+
+
+def check_command(command: list[str], minimum: tuple[int, int, int]) -> str | None:
+    """Return the problem with a command, or None."""
+    if shutil.which(command[0]) is None:
+        return f"{command[0]} not found on PATH"
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=20, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"could not run: {type(error).__name__}"
+    if done.returncode:
+        return f"'{' '.join(command)}' failed"
+    return compare(parse_version(done.stdout or done.stderr), minimum)
+
+
+def check_cli(name: str) -> str | None:
+    return check_command([name, "--version"], CLIS[name])
+
+
+def check_python() -> str | None:
+    return compare(tuple(sys.version_info[:3]), PYTHON_MIN)
