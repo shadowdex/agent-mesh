@@ -47,8 +47,8 @@ def triage_prompt(description: str, memory: str) -> str:
 
 def develop_prompt(description: str, acceptance: str, feedback: str, memory: str) -> str:
     return (
-        "You fix a task by editing files in the current directory. Do not run commands or "
-        f"commit: tests run afterwards. Keep the change small and add a test. {UNTRUSTED}\n"
+        "You fix a task by editing files in the current directory. You may read files, but do not "
+        f"run tests or commit: that happens afterwards. Keep the change small and add a test. {UNTRUSTED}\n"
         f"{block('Task', description)}{block('Acceptance criteria', acceptance)}"
         f"{block('Why the last attempt failed', feedback)}{block('Project memory', memory)}"
     )

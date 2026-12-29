@@ -1,67 +1,73 @@
 # agents-mesh
 
-First milestone of the design in `redis-agent-swarm.md`: a developer and a reviewer
-worker passing jobs through Redis Streams, with mock models.
+Agents (triage, developer, reviewer, security reviewer) coordinating through Redis
+Streams, with a supervisor, shared memory and a live dashboard. Design notes:
+`redis-agent-swarm.md`.
 
-## Requirements
+## Start
 
-Python 3.13, Git, Docker with Compose, and `uv`. Nothing installs these or the
-model CLIs for you. `swarm doctor` checks commands and minimum versions (listed in
-`swarm/requirements.py`) and exits with an error if something needed is missing.
-CLIs that no worker is configured to use only produce a warning.
+Needs Python 3.13, Git, Docker with Compose and `uv`; model CLIs are not installed for you.
 
-## Run
-
+    uv run swarm init               # random Redis and dashboard passwords in .env
     docker compose up -d --wait
-    uv sync
     uv run swarm doctor
-    uv run swarm dashboard          # http://127.0.0.1:8799
-    uv run swarm worker developer   # in another terminal
-    uv run swarm worker reviewer    # in another terminal
+    uv run swarm dashboard          # http://127.0.0.1:8799, user "swarm", password in .env
+    uv run swarm up                 # another terminal
     uv run swarm submit
 
-Redis Insight is on http://127.0.0.1:5541 (add the database `redis:6379`).
+Settings are in `swarm.toml`, secrets in `.env`. Redis Insight: http://127.0.0.1:5541
+(add `redis:6379` with `REDIS_PASSWORD`).
 
-## Scaling and limits
+## Real models
 
-    uv run swarm up     # instead of starting workers by hand
+Set a role's `provider` to `claude`, `codex`, `gemini` or `grok` and `auth` to
+`subscription` or `api_key`. The reviewer calls no model: it runs `[checks]`.
+`[budget]` caps time, cost and calls. Codex and Gemini report no cost, so only the
+call cap limits them.
 
-It starts and retires workers according to `min`, `max` and `[limits]` in
-`workers.toml` (restart it after a change).
+## Containers
 
-| Situation | What happens |
-|---|---|
-| Over a soft CPU or memory limit | Drain: no new workers or jobs, idle extras retire in `retire_order` |
-| Below both `resume_below_*` values | Back to normal |
-| Over a hard limit for `hard_samples` checks | `requeue_newest`: the newest job's process group is killed and the job requeued without using an attempt. `drain`: nothing more |
+Hard CPU and memory limits, one CLI per image:
 
-The last running job is never stopped, so the swarm keeps making progress. A
-stopped job starts again from the beginning; its partial work is lost. These are
-sampled limits, not a hard cap, and Redis (in Docker) is not counted. A true cap
-needs containers with CPU and memory limits. Run only one supervisor.
+    DEVELOPER_IMAGE=worker-claude TRIAGE_IMAGE=worker-claude SECURITY_IMAGE=worker-codex \
+      docker compose --profile workers up -d --build
+    docker compose --profile workers run --rm developer submit
 
-## Test
+Containers use API keys (or `CLAUDE_CODE_OAUTH_TOKEN`). Their number is fixed
+(`--scale developer=2`): `swarm up` manages host processes only. To give a
+container a grant, also add the variable to its service in `compose.yaml`.
 
-    uv run pytest
-    uv run ruff check .
+## Issues and pull requests
 
-## How recovery works
+    uv run swarm import owner/repo --label swarm     # uses your gh login
+    uv run swarm publish owner/repo task-1234abcd    # draft PR, only for approved tasks
 
-- A job stays pending until `XACK`. After `SWARM_IDLE_MS` another worker takes it over.
-- The result and the follow-up job are saved in one Lua script, only if the worker
-  still owns the task.
-- A live worker resets the idle time of its job while it works.
-- A rate-limited job is parked in a sorted set without using up an attempt.
+`--forge gitlab` uses `glab`. Use a separate `SWARM_PREFIX` per repository.
 
-## Simulate trouble (mock only)
+## Shared memory, evaluation, tests
 
-`SWARM_MOCK_DELAY`, `SWARM_MOCK_RATE_LIMIT`, `SWARM_MOCK_RETRY_AFTER`,
-`SWARM_MOCK_BAD_FIRST`, `SWARM_CRASH_AT=before_save|after_save`
+    uv run swarm memory list | set NAME VALUE | verify NAME
+    uv run swarm eval --mode both    # needs `swarm up` for the swarm side
+    uv run pytest && uv run ruff check .
 
-## Not done yet
+## What happens when
 
-- CLI adapters (Claude, Codex, Gemini, Grok) and fallback to an API key
-- Triage worker and GitHub pull requests
-- Worker containers and per-task virtual environments. The reviewer runs the
-  repository's tests directly on your machine: only use the sample repository.
-- Pinned image digests (`uv.lock` pins the Python packages)
+- A worker dies: its job is taken over; results are saved only by the current owner.
+- A rate limit: the job waits without using an attempt. API key fallback is opt-in.
+- Over a soft resource limit: no new work. Over a hard limit: the newest job is requeued.
+- An agent proposes a next step: code allows only the roles listed in `next`.
+
+## Security limits
+
+- Grants decide which variables a role receives. They are **not a sandbox**: on the
+  host an agent can read your home folder, and inside a container it runs as the
+  same user as its worker, which holds the Redis password.
+- Claude gets no shell tool. Codex has a shell inside its own sandbox.
+- Run untrusted repositories only in containers. There is no credential broker yet.
+
+## Not verified
+
+- Gemini adapter (installed CLI too old) and Grok adapter (not signed in).
+- `import`/`publish` against real GitHub or GitLab (tested with a stand-in).
+- A full multi-agent run on real models, and a meaningful comparison: the mock only
+  solves one of the three `evals/` cases.

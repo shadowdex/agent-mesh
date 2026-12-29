@@ -96,7 +96,7 @@ def agent_env(role: str, auth: str) -> dict[str, str]:
     names = [*SAFE_ENV, *granted_names(role)]
     if credential := auth_env_name(provider, auth):
         names.append(credential)
-    return {n: os.environ[n] for n in names if n in os.environ}
+    return {n: os.environ[n] for n in names if os.environ.get(n)}  # skip empty ones
 
 
 def worker_env(role: str) -> dict[str, str]:
